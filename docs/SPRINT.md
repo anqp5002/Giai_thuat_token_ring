@@ -1,12 +1,12 @@
 # Kế hoạch 3 sprint — Token Ring Lab
 
-Lập ngày 29/11/2026. Mỗi sprint 1 tuần. Nếu biết ngày demo/nộp bài thì dời các mốc cho khớp, giữ nguyên thứ tự.
+Thời gian từng sprint do nhóm tự chia; chỉ cần giữ đúng thứ tự (sprint sau dựa trên kết quả sprint trước).
 
-| Sprint | Thời gian | Mục tiêu |
-|---|---|---|
-| Sprint 1 | 30/11 – 06/12 | Chốt giao thức, gộp tài liệu vào `main`, có vòng token chạy được |
-| Sprint 2 | 07/12 – 13/12 | Đủ chịu lỗi, lưu trữ, Chaos Panel; ghép trên 1 máy (mô phỏng) |
-| Sprint 3 | 14/12 – 20/12 | Chạy thật trên 4 laptop, đủ 12 TH bắt buộc, đo số liệu, tập demo |
+| Sprint | Mục tiêu |
+|---|---|
+| Sprint 1 | Chốt giao thức, gộp tài liệu vào `main`, có vòng token chạy được |
+| Sprint 2 | Đủ chịu lỗi, lưu trữ, Chaos Panel; ghép trên 1 máy (mô phỏng) |
+| Sprint 3 | Chạy thật trên 4 laptop, đủ 12 TH bắt buộc, đo số liệu, tập demo |
 
 Phân công theo người giữ như mục "Phân công" của README (nhánh `docs/sua-readme-r1`):
 **Pham An** (lõi giao thức), **Ho Van Duc** (chịu lỗi), **Khánh Duy Phạm** (lưu trữ + đo số liệu), **HieuNguyen** (giao diện + Chaos Panel).
@@ -15,17 +15,17 @@ Phân công theo người giữ như mục "Phân công" của README (nhánh `d
 
 - Mỗi việc làm trên nhánh riêng (`core/...`, `fault/...`, `storage/...`, `ui/...`), mở Pull Request, cần 1 người khác review rồi mới merge. Không push thẳng lên `main`.
 - Tên message, tên trường lấy đúng theo `docs/PROTOCOL.md`. Muốn đổi thì sửa PROTOCOL trước, báo cả nhóm.
-- Cuối mỗi sprint họp ngắn (tối Chủ nhật): mỗi người nói xong gì, vướng gì; việc chưa xong chuyển sang sprint sau và ghi lại ở cuối file này.
+- Cuối mỗi sprint họp ngắn: mỗi người nói xong gì, vướng gì; việc chưa xong chuyển sang sprint sau và ghi lại ở cuối file này.
 
 ---
 
-## Sprint 1 (30/11 – 06/12): Nền móng
+## Sprint 1: Nền móng
 
 **Mục tiêu:** cả nhóm code trên cùng một giao thức; trên 1 máy chạy được 4 node, token chuyền quanh vòng (TH1) và mượn/trả được (TH2).
 
 | Người | Việc | Xong khi |
 |---|---|---|
-| Pham An | Chốt `docs/PROTOCOL.md` (bản r5 + thuật ngữ) và mục API `RingNode` (mục 12). Merge các nhánh tài liệu vào `main`: `docs/sua-readme-r1`, `docs/protocol`, `docs/thiet-ke-du-lieu-kho`, `docs/tong-hop-cac-truong-hop-token-ring` | `main` có README bản phân công + PROTOCOL + 2 tài liệu thiết kế; hạn **thứ Tư 02/12** (3 người kia chờ mốc này) |
+| Pham An | Chốt `docs/PROTOCOL.md` (bản r5 + thuật ngữ) và mục API `RingNode` (mục 12). Merge các nhánh tài liệu vào `main`: `docs/sua-readme-r1`, `docs/protocol`, `docs/thiet-ke-du-lieu-kho`, `docs/tong-hop-cac-truong-hop-token-ring` | `main` có README bản phân công + PROTOCOL + 2 tài liệu thiết kế; **làm đầu tiên**, 3 người kia chờ mốc này |
 | Pham An | `token_ring.py`: `RingNode` có `start`/`stop`/`submit`/`snapshot`, `config.json`, TCP giữa các node, chuyền `TOKEN` + `TOKEN_ACK`, `seq`, `epoch`, quy tắc ghi (mục 5, 6) | 4 node chạy trên 1 máy (4 cổng localhost), token chạy đều; `submit` BORROW/RETURN trả đúng mã kết quả |
 | Ho Van Duc | Sửa `tổng hợp 12 trường hợp token_ring.md` cho khớp bảng TH1–TH14 của README. Thiết kế `fault.py`: heartbeat, phát hiện `NODE_DEAD`, danh sách thành viên + quorum 3/4 (mục 7, 9, 10 PROTOCOL) | Tài liệu TH khớp README; `fault.py` có heartbeat + danh sách thành viên chạy được với `RingNode` bản đầu |
 | Khánh Duy Phạm | `storage.py` theo `THIET_KE_DU_LIEU_KHO.md`: SQLite `inventory.db` (devices, state_metadata, request_results, protocol_state), hàm đọc/ghi mà `RingNode` gọi (mục 12 PROTOCOL) | Có test nhỏ: ghi state, đọc lại, bỏ `request_id` trùng |
@@ -35,7 +35,7 @@ Phân công theo người giữ như mục "Phân công" của README (nhánh `d
 
 ---
 
-## Sprint 2 (07/12 – 13/12): Chịu lỗi + Chaos Panel
+## Sprint 2: Chịu lỗi + Chaos Panel
 
 **Mục tiêu:** đủ cơ chế chịu lỗi; trên 1 máy (mô phỏng) diễn được TH3–TH12 bằng nút Chaos Panel.
 
@@ -50,7 +50,7 @@ Phân công theo người giữ như mục "Phân công" của README (nhánh `d
 
 ---
 
-## Sprint 3 (14/12 – 20/12): 4 laptop thật + tập demo
+## Sprint 3: 4 laptop thật + tập demo
 
 **Mục tiêu:** chạy thật trên 4 laptop qua mạng LAN, đủ 12 TH bắt buộc, sẵn sàng trình bày khoảng 15 phút.
 
@@ -68,8 +68,8 @@ Phân công theo người giữ như mục "Phân công" của README (nhánh `d
 
 ## Việc chuyển sprint
 
-Ghi ở đây mỗi tối Chủ nhật: việc nào chưa xong, chuyển sang sprint nào, ai giữ.
+Ghi ở đây mỗi cuối sprint: việc nào chưa xong, chuyển sang sprint nào, ai giữ.
 
-| Ngày | Việc | Chuyển sang | Người |
+| Sprint | Việc | Chuyển sang | Người |
 |---|---|---|---|
 | | | | |
