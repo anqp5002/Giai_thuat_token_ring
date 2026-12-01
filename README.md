@@ -98,10 +98,28 @@ Thứ tự làm (có phụ thuộc):
 3. Ghép trên 1 máy bằng chế độ mô phỏng, sau đó chạy thật trên 4 laptop theo 12 TH bắt buộc.
 4. Tập demo theo 3 hồi (khoảng 15 phút); TH13 và TH14 chỉ diễn nếu kịp.
 
+## Chạy thử
+
+Cần Python 3.10 trở lên, không cần cài thêm thư viện.
+
+```bash
+# 4 node trên 1 máy (cổng 5001-5004), gõ lệnh vào terminal
+python token_ring.py --local
+#   M2 borrow DEV-01 | M3 return DEV-01 | M1 snap | M2 drop_token | M3 freeze 4 | quit
+
+# 4 laptop: sửa host trong config.json thành IP LAN của từng máy, rồi mỗi máy chạy node của mình
+python token_ring.py M1 --config config.json
+
+# Chạy toàn bộ test (fault, storage, RingNode qua TCP thật)
+python -m unittest discover -s tests
+```
+
+Mỗi node lưu bản sao vào SQLite riêng (`data/inventory_<node>.db` khi chạy từ dòng lệnh).
+
 ## Trạng thái
 
-- `main`: mới có README, chưa có code.
-- Nhánh `tv4/token-ring-dashboard`: có dashboard Tkinter nhưng **chưa chạy được** vì thiếu `token_ring.py` (`from token_ring import RingNode` báo ImportError).
-- Nhánh `docs/tong-hop-cac-truong-hop-token-ring`: tài liệu tổng hợp các trường hợp (TH).
-- Nhánh `docs/thiet-ke-du-lieu-kho`: thiết kế dữ liệu (DB).
-- `docs/PROTOCOL.md`: đang viết.
+- `docs/PROTOCOL.md`: bản r5, đã chốt; code theo đúng tài liệu này.
+- `token_ring.py`: `RingNode` (TCP, chuyền `TOKEN`/`TOKEN_ACK`, `seq`, epoch, quy tắc ghi, chaos hooks), dùng `fault.py` và `storage.py`. Test tích hợp `tests/test_ring_node.py` chạy 4 node qua TCP thật cho TH1–TH12 và TH14.
+- `fault.py` (Ho Van Duc), `storage.py` (Khánh Duy Phạm): đã ghép với `RingNode`.
+- Nhánh `tv4/token-ring-dashboard`: dashboard Tkinter, cần chuyển sang API `RingNode` mới (mục 12 PROTOCOL).
+- Kế hoạch 3 sprint: `docs/SPRINT.md`.
