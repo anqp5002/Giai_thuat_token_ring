@@ -613,5 +613,33 @@ class FaultSimulationTests(unittest.TestCase):
         self.assertEqual(snap["ring"], ["M1", "M2", "M3", "M4"])
 
 
+class ElectionWithSyncingNodeTests(unittest.TestCase):
+    def test_th9_reopen_one_node_restores_quorum(self):
+        """TH9: còn 2 máy ACTIVE, mở lại M3 (SYNCING) thì phải bầu được Monitor và ghi lại."""
+        net = bootstrap_active_cluster(SimNetwork())
+        net.kill("M3")
+        net.kill("M4")
+        net.step(1.0, steps=5)
+        self.assertFalse(net.nodes["M1"].can_write())
+        net.revive("M3")
+        net.nodes["M3"].start(promised_epoch=net.nodes["M3"].promised_epoch, monitor=None)
+        net.step(1.0, steps=6)
+        for nid in ("M1", "M2", "M3"):
+            self.assertEqual(net.nodes[nid].status, STATUS_ACTIVE)
+            self.assertEqual(net.nodes[nid].monitor, "M3")
+        self.assertTrue(net.nodes["M1"].can_write())
+        self.assertEqual(net.queue, [])
+
+    def test_election_dropped_when_initiator_is_gone(self):
+        """ELECTION quay lại node đã có trong ids (initiator đã chết) thì bị bỏ, không chạy vòng mãi."""
+        net = bootstrap_active_cluster(SimNetwork())
+        m1 = net.nodes["M1"]
+        msg = make_message("ELECTION", "M3", "M1", m1.promised_epoch, 99,
+                           initiator="M4", ids=["M4", "M1", "M2", "M3"])
+        before = len(net.hosts["M1"].sent)
+        self.assertFalse(m1.handle_message(msg, net.clock()))
+        self.assertEqual(len(net.hosts["M1"].sent), before)
+
+
 if __name__ == "__main__":
     unittest.main()
