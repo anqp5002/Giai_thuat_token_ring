@@ -723,7 +723,10 @@ class FaultManager:
     # --- §8 Ring Election ---
 
     def _start_election(self, now, cold_start=False):
-        any_status = cold_start or (self.status == STATUS_SYNCING)
+        # ELECTION/COORDINATOR đi qua mọi node còn heartbeat, kể cả SYNCING (mục 9 bước 2):
+        # nếu chỉ đi qua node ACTIVE thì node SYNCING phát động bầu cử không bao giờ nhận lại
+        # message (TH9: mở lại 1 máy khi cụm còn 2 máy ACTIVE).
+        any_status = True
         succ = self.membership.next_alive_successor(self.node_id, now, any_status=any_status)
         if succ is None:
             self._election_in_progress = False
@@ -739,7 +742,7 @@ class FaultManager:
     def _on_election(self, msg, now):
         initiator = msg["initiator"]
         ids = list(msg["ids"])
-        any_status = self._election_cold_start or (self.status == STATUS_SYNCING)
+        any_status = True
 
         if initiator == self.node_id:
             self._election_in_progress = False
@@ -755,8 +758,11 @@ class FaultManager:
                 self._election_retry_after = now + self.election_timeout
             return True
 
-        if self.node_id not in ids:
-            ids.append(self.node_id)
+        if self.node_id in ids:
+            # Message đã đi hết vòng mà không về được initiator (initiator đã chết):
+            # bỏ, để không chạy vòng mãi. Lượt bầu mới sẽ do node khác phát động.
+            return False
+        ids.append(self.node_id)
         succ = self.membership.next_alive_successor(self.node_id, now, any_status=any_status)
         if succ is not None:
             self._send("ELECTION", succ, initiator=initiator, ids=ids)
@@ -796,7 +802,7 @@ class FaultManager:
         if self._last_applied_coordinator == coord_key and self.monitor == new_monitor:
             return True
 
-        any_status = self._election_cold_start or (self.status == STATUS_SYNCING)
+        any_status = True
         self._apply_coordinator(new_monitor, members, now)
         succ = self.membership.next_alive_successor(self.node_id, now, any_status=any_status)
         if succ is not None:
