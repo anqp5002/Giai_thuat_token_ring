@@ -32,6 +32,7 @@ from fault import (
     FaultHost,
     FaultManager,
 )
+from metrics import MetricsCollector
 from storage import Storage
 
 ACTIONS = ("BORROW", "RETURN")
@@ -226,6 +227,7 @@ class RingNode(FaultHost):
         self.db_path = db_path if db_path is not None else f"inventory_{node_id}.db"
 
         self.fault = FaultManager(node_id, config, self, clock=clock)
+        self.metrics = MetricsCollector(node_id, n_nodes=len(config["nodes"]), clock=clock)
 
         # Trạng thái giao thức: chỉ luồng worker được đụng tới.
         self.lamport = 0
@@ -350,6 +352,7 @@ class RingNode(FaultHost):
         sender.send(encode_message(msg))
 
     def emit(self, kind, data):
+        self.metrics.on_event(kind, data, self.clock())
         if self.on_event is None:
             return
         try:
@@ -645,6 +648,7 @@ class RingNode(FaultHost):
             return
         recent = token["recent_requests"]
         for req in queued:
+            self.metrics.on_cs_enter(req.request_id, token["epoch"], token["seq"], now)
             old = next((r for r in recent if r["request_id"] == req.request_id), None)
             if old is not None:
                 self._finish(req, old["result"])          # (b): không ghi lại
@@ -718,9 +722,12 @@ class RingNode(FaultHost):
         req.futures.append(fut)
         req.submitted_seq = self.max_seq_seen
         self.requests[rid] = req
+        self.metrics.on_submit(rid, self.fault.promised_epoch, self.max_seq_seen, self.clock())
 
     def _finish(self, req, result):
         self.requests.pop(req.request_id, None)
+        if result == "NO_QUORUM":
+            self.metrics.on_cancel(req.request_id)
         for fut in req.futures:
             self._resolve(fut, req.request_id, result, emit=False)
         self.emit("REQUEST_DONE", {"request_id": req.request_id, "result": result,
@@ -823,6 +830,7 @@ class RingNode(FaultHost):
                 for r in self.requests.values()],
             "frozen": self._is_frozen(),
             "isolated": sorted(self.isolated),
+            "metrics": self.metrics.summary(),
         })
         with self._snap_lock:
             self._snapshot = snap

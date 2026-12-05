@@ -34,11 +34,23 @@ class DemoRing:
         }
         self.pending = {node: deque() for node in MEMBERS}
         self.seq = 0
+        self.unsafe_mode = False
 
     def submit(self, node: str, device: str, borrow: bool) -> Future[bool]:
         future = Future()
         self.pending[node].append((device, borrow, future))
         return future
+
+    def unsafe_borrow_race(self, device: str) -> dict[str, bool]:
+        """Mô phỏng TH3 khi tắt Token Ring: 4 máy đọc cùng lúc rồi ghi đè nhau."""
+        entry = self.state[device]
+        snapshots = {node: entry["status"] == "AVAILABLE" for node in MEMBERS}
+        results = {}
+        for node, ok in snapshots.items():
+            if ok:
+                entry.update(status="BORROWED", by=node)
+            results[node] = ok
+        return results
 
     def step(self):
         sender = MEMBERS[self.seq % len(MEMBERS)]
@@ -214,6 +226,8 @@ class RingView(ttk.Frame):
         self._label(overview, "Vòng token", size=14, bold=True).pack(anchor="w")
         self.summary = tk.StringVar(value="Đang chờ trạng thái vòng")
         self._label(overview, variable=self.summary, color=MUTED).pack(anchor="w")
+        self.metrics_text = tk.StringVar(value="Số liệu: chưa có mẫu đo")
+        self._label(overview, variable=self.metrics_text, color=MUTED).pack(anchor="w", pady=(2, 0))
         self.ring_canvas = tk.Canvas(overview, height=120, highlightthickness=0)
         self.ring_canvas.pack(fill="x", pady=(8, 0))
         self.ring_canvas.bind("<Configure>", lambda event: self._highlight_token())
@@ -401,7 +415,21 @@ class RingView(ttk.Frame):
                 f"{snapshot.get('status', '—')} · Monitor {snapshot.get('monitor') or '—'}"
                 f" · Epoch {snapshot.get('epoch', '—')} · {access}"
             )
+            self._update_metrics_summary(snapshot.get("metrics"))
         self._update_request_buttons()
+
+    def _update_metrics_summary(self, metrics):
+        if not metrics:
+            return
+        avg_hops = "—" if metrics.get("avg_hops") is None else f"{metrics['avg_hops']:.2f}"
+        avg_wait = "—" if metrics.get("avg_wait_s") is None else f"{metrics['avg_wait_s']:.2f}s"
+        avg_rt = "—" if metrics.get("avg_round_trip_s") is None else f"{metrics['avg_round_trip_s']:.2f}s"
+        avg_msg = "—" if metrics.get("avg_messages_per_cs") is None else f"{metrics['avg_messages_per_cs']:.1f}"
+        self.metrics_text.set(
+            f"Chặng chờ TB: {avg_hops} (lý thuyết {metrics.get('theoretical_avg_hops', 2.0):.1f})"
+            f" · Chờ TB: {avg_wait} · 1 vòng: {avg_rt}"
+            f" · Msg/CS: {avg_msg} · HB: {metrics.get('heartbeat_messages', 0)}"
+        )
 
     def _update_request_buttons(self):
         enabled = self.can_write and self.pending_request is None
@@ -525,6 +553,8 @@ def open_chaos_panel(view, node):
         ("Tự dừng khi nhận token", "crash_on_next_token", (True,)),
         ("Hủy tự dừng", "crash_on_next_token", (False,)),
         ("Đóng băng 4 giây", "freeze", (4,)),
+        ("Bỏ TOKEN kế tiếp", "drop_next", ("TOKEN",)),
+        ("Bỏ TOKEN_ACK kế tiếp", "drop_next", ("TOKEN_ACK",)),
         ("Bỏ cô lập", "isolate", ([],)),
     )
     for label, hook, args in actions:
@@ -574,6 +604,8 @@ def run_network(root, node_id, config, observer):
                 break
             message = data.get("message", data)
             event_type = message.get("type", kind)
+            if event_type == "HEARTBEAT":
+                continue
             view.write_log(f"{kind} {json.dumps(data, ensure_ascii=False)}",
                            node=node_id, event_type=event_type)
         root.after(150, tick)
@@ -628,6 +660,58 @@ def main():
     view = RingView(root, MEMBERS, demo.submit, local_id=args.node,
                     observer=args.observer, address="127.0.0.1 · mô phỏng")
     view.pack(fill="both", expand=True)
+
+    sim_bar = ttk.Frame(view)
+    sim_bar.pack(fill="x", pady=(8, 0))
+    unsafe_var = tk.BooleanVar(value=False)
+
+    def toggle_unsafe():
+        demo.unsafe_mode = unsafe_var.get()
+        mode_text = "TẮT Token Ring (unsafe)" if demo.unsafe_mode else "BẬT Token Ring (an toàn)"
+        view.write_log(f"Chế độ TH3: {mode_text}")
+
+    def run_th3_race():
+        device = view.device.get()
+        if demo.unsafe_mode:
+            view.write_log(f"TH3 (unsafe): 4 máy cùng đọc {device}, chờ 300ms rồi ghi...")
+
+            def finish_unsafe():
+                results = demo.unsafe_borrow_race(device)
+                winners = [n for n, ok in results.items() if ok]
+                view.update_inventory(demo.state)
+                view.write_log(
+                    f"TH3 (unsafe) kết quả {device}: {len(winners)} máy cùng báo thành công ({', '.join(winners)})!"
+                )
+
+            root.after(300, finish_unsafe)
+        else:
+            view.write_log(f"TH3 (Token Ring): 4 máy cùng gửi yêu cầu mượn {device}...")
+            for member in MEMBERS:
+                fut = demo.submit(member, device, True)
+                fut.add_done_callback(
+                    lambda f, m=member: root.after(
+                        0,
+                        lambda: view.write_log(
+                            f"TH3 (Token Ring) {m}: {'Thành công' if f.result() else 'Bị từ chối (đã có người mượn)'}",
+                            node=m,
+                            event_type="TOKEN",
+                        ),
+                    )
+                )
+
+    ttk.Checkbutton(
+        sim_bar,
+        text="Tắt Token Ring (unsafe - TH3)",
+        variable=unsafe_var,
+        command=toggle_unsafe,
+    ).pack(side="left")
+    ttk.Button(
+        sim_bar,
+        text="4 máy bấm Mượn cùng lúc (TH3)",
+        style="Batch.TButton",
+        command=run_th3_race,
+    ).pack(side="right")
+
     view.write_log(f"Khởi động máy {args.node} · mô phỏng trong một tiến trình.")
     for node in MEMBERS:
         view.update_connection(node, "Hoạt động mô phỏng")
