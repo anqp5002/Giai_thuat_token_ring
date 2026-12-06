@@ -47,8 +47,12 @@ class MetricsCollector:
         self._wait_samples.append(max(0.0, now - entry["started_at"]))
         self._msg_samples.append(entry["messages"])
 
-        # PROTOCOL §13: drop hop sample if epoch changed between submit and CS entry.
-        if epoch == entry["epoch"] and token_seq >= entry["start_seq"]:
+        # PROTOCOL §13: drop hop sample if epoch changed or start_seq is unknown (< 0).
+        if (
+            epoch == entry["epoch"]
+            and entry["start_seq"] >= 0
+            and token_seq >= entry["start_seq"]
+        ):
             self._hops_samples.append(token_seq - entry["start_seq"])
 
     def on_cancel(self, request_id):
@@ -104,4 +108,72 @@ class MetricsCollector:
 
 def _avg(values):
     return sum(values) / len(values) if values else None
+
+
+def _weighted_avg(summaries, value_key, weight_key):
+    total_weight = 0
+    weighted_sum = 0.0
+    for s in summaries:
+        val = s.get(value_key)
+        weight = s.get(weight_key, 0) or 0
+        if val is not None and weight > 0:
+            weighted_sum += val * weight
+            total_weight += weight
+    return weighted_sum / total_weight if total_weight > 0 else None
+
+
+def merge_cluster_metrics(summaries):
+    """Aggregate per-node MetricsCollector.summary() dicts for Observer cluster view."""
+    valid = [s for s in summaries if isinstance(s, dict) and s]
+    if not valid:
+        return {
+            "node_id": "CLUSTER",
+            "n_nodes": 0,
+            "theoretical_avg_hops": 0.0,
+            "cs_count": 0,
+            "hops_count": 0,
+            "avg_hops": None,
+            "min_hops": None,
+            "max_hops": None,
+            "hops_distribution": {},
+            "avg_wait_s": None,
+            "round_trip_count": 0,
+            "avg_round_trip_s": None,
+            "min_round_trip_s": None,
+            "max_round_trip_s": None,
+            "avg_messages_per_cs": None,
+            "total_token_messages": 0,
+            "heartbeat_messages": 0,
+        }
+
+    n_nodes = max((s.get("n_nodes", 0) or 0) for s in valid) or len(valid)
+    hops_dist = Counter()
+    for s in valid:
+        for hops, count in (s.get("hops_distribution") or {}).items():
+            hops_dist[hops] += count
+
+    min_hops_vals = [s["min_hops"] for s in valid if s.get("min_hops") is not None]
+    max_hops_vals = [s["max_hops"] for s in valid if s.get("max_hops") is not None]
+    min_rt_vals = [s["min_round_trip_s"] for s in valid if s.get("min_round_trip_s") is not None]
+    max_rt_vals = [s["max_round_trip_s"] for s in valid if s.get("max_round_trip_s") is not None]
+
+    return {
+        "node_id": "CLUSTER",
+        "n_nodes": n_nodes,
+        "theoretical_avg_hops": n_nodes / 2.0,
+        "cs_count": sum(s.get("cs_count", 0) or 0 for s in valid),
+        "hops_count": sum(s.get("hops_count", 0) or 0 for s in valid),
+        "avg_hops": _weighted_avg(valid, "avg_hops", "hops_count"),
+        "min_hops": min(min_hops_vals) if min_hops_vals else None,
+        "max_hops": max(max_hops_vals) if max_hops_vals else None,
+        "hops_distribution": dict(sorted(hops_dist.items())),
+        "avg_wait_s": _weighted_avg(valid, "avg_wait_s", "cs_count"),
+        "round_trip_count": sum(s.get("round_trip_count", 0) or 0 for s in valid),
+        "avg_round_trip_s": _weighted_avg(valid, "avg_round_trip_s", "round_trip_count"),
+        "min_round_trip_s": min(min_rt_vals) if min_rt_vals else None,
+        "max_round_trip_s": max(max_rt_vals) if max_rt_vals else None,
+        "avg_messages_per_cs": _weighted_avg(valid, "avg_messages_per_cs", "cs_count"),
+        "total_token_messages": sum(s.get("total_token_messages", 0) or 0 for s in valid),
+        "heartbeat_messages": sum(s.get("heartbeat_messages", 0) or 0 for s in valid),
+    }
 
