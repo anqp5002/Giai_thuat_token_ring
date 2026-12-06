@@ -508,5 +508,161 @@ class RingNodeTests(unittest.TestCase):
         self.assertEqual(self.c.snaps()["M1"]["state"]["DEV-01"]["borrowed_by"], "M2")
 
 
+class ChaosHookTests(unittest.TestCase):
+    """Sprint 2: TH5, TH14 và 6 chaos hook của PROTOCOL mục 11, chạy qua TCP thật."""
+
+    def setUp(self):
+        self.c = Cluster()
+        self.c.start_all()
+        self.c.wait_ready()
+
+    def tearDown(self):
+        self.c.close()
+
+    def sent(self, msg_type, nid=None):
+        with self.c.lock:
+            return [d for (n, k, d) in self.c.events
+                    if k == "MESSAGE_SENT" and d["type"] == msg_type and (nid is None or n == nid)]
+
+    def tokens_dropped(self, reason, nid, seq):
+        return [d for d in self.c.dropped(reason, nid) if d["message"].get("seq") == seq]
+
+    def stale_token_scenario(self):
+        """M1 giữ token epoch 1, M3 hủy token để đổi epoch; trả về (state_version, epoch) sau khi vòng ổn định."""
+        self.c.wait(lambda s: s["M1"]["max_seq_seen"] >= 2, msg="M1 chưa giữ token")
+        self.c.nodes["M3"].drop_token()
+        self.c.wait(lambda s: all(x["epoch"] >= 2 for x in s.values()), msg="không đổi epoch")
+        self.c.wait_ready()
+
+    # --- TH5 ---------------------------------------------------------------
+
+    def test_th5_stale_token_dropped_and_state_unchanged(self):
+        self.assertEqual(self.c.submit("M2", "DEV-01", "BORROW")["result"], "SUCCESS")
+        self.c.wait_converged()
+        self.stale_token_scenario()
+        self.c.wait_converged()
+        before = {n: (s["state_version"], s["state"], s["epoch"]) for n, s in self.c.snaps().items()}
+        self.c.nodes["M1"].resend_old_token()
+        self.c.wait(lambda s: bool(self.c.dropped("stale_epoch", "M2")), msg="token cũ không bị hủy")
+        drop = self.c.dropped("stale_epoch", "M2")[0]
+        self.assertEqual(drop["message"]["type"], "TOKEN")
+        self.assertLess(drop["message"]["epoch"], before["M2"][2])
+        time.sleep(0.5)
+        self.c.wait_converged()
+        after = {n: (s["state_version"], s["state"], s["epoch"]) for n, s in self.c.snaps().items()}
+        self.assertEqual({n: v[:2] for n, v in before.items()}, {n: v[:2] for n, v in after.items()})
+        self.assertEqual({v[2] for v in after.values()}, {before["M1"][2]})   # epoch không bị kéo lùi
+
+    # --- TH14 --------------------------------------------------------------
+
+    def test_th14_lost_ack_duplicate_dropped_but_acked_and_written_once(self):
+        self.c.nodes["M3"].drop_next("TOKEN_ACK")
+        self.c.wait(lambda s: bool(self.c.dropped("duplicate_seq", "M3")), msg="không gửi lại token")
+        dup = self.c.dropped("duplicate_seq", "M3")[0]["message"]
+        # ACK đầu bị bỏ (không có MESSAGE_SENT); token trùng vẫn được ACK lại cùng seq
+        lost_ack = self.c.dropped("drop_next", "M3")[0]["message"]
+        self.assertEqual((lost_ack["type"], lost_ack["seq"]), ("TOKEN_ACK", dup["seq"]))
+        self.c.wait(lambda s: any(a["seq"] == dup["seq"] for a in self.sent("TOKEN_ACK", "M3")),
+                    msg="token trùng không được ACK lại")
+        self.assertFalse(self.sent("TOKEN_LOST"), "node còn heartbeat không được phát TOKEN_LOST")
+        self.assertEqual({s["epoch"] for s in self.c.snaps().values()}, {1})
+        # một request_id chỉ ghi một lần dù token đi vòng nhiều lần
+        rid = "req-th14-once"
+        self.assertEqual(self.c.submit("M3", "DEV-02", "BORROW", rid)["result"], "SUCCESS")
+        self.assertEqual(self.c.submit("M3", "DEV-02", "BORROW", rid)["result"], "SUCCESS")
+        self.c.wait_converged()
+        self.assertEqual({s["state_version"] for s in self.c.snaps().values()}, {1})
+
+    def test_th14_lost_token_resends_same_seq_without_token_lost(self):
+        self.c.nodes["M3"].drop_next("TOKEN")
+        self.c.wait(lambda s: bool(self.c.dropped("drop_next", "M3")), msg="M3 chưa bỏ TOKEN")
+        lost = self.c.dropped("drop_next", "M3")[0]["message"]
+        self.assertEqual(lost["type"], "TOKEN")
+        # token cùng seq được gửi lại và tới M4 đúng một lần (không phải duplicate_seq)
+        self.c.wait(lambda s: len([t for t in self.sent("TOKEN", "M3") if t["seq"] == lost["seq"]]) >= 1,
+                    msg="không gửi lại cùng seq")
+        self.c.wait(lambda s: s["M4"]["max_seq_seen"] >= lost["seq"], msg="M4 không nhận token gửi lại")
+        self.assertFalse(self.tokens_dropped("duplicate_seq", "M4", lost["seq"]))
+        self.assertFalse(self.sent("TOKEN_LOST"), "node nhận còn heartbeat không được phát TOKEN_LOST")
+        self.assertEqual({s["epoch"] for s in self.c.snaps().values()}, {1})
+        self.assertEqual(self.c.submit("M2", "DEV-01", "BORROW")["result"], "SUCCESS")
+
+    # --- 6 hook mục 11: tác dụng + MESSAGE_DROPPED với đúng lý do -----------
+
+    def test_hook_drop_token_when_not_holding_drops_next_token(self):
+        self.c.nodes["M2"].drop_token()
+        self.c.wait(lambda s: bool(self.c.dropped("drop_token", "M2")), msg="không hủy token")
+        self.assertEqual(self.c.dropped("drop_token", "M2")[0]["message"]["type"], "TOKEN")
+        self.c.wait(lambda s: all(x["epoch"] >= 2 for x in s.values()), msg="Monitor không tạo lại token")
+
+    def test_hook_drop_token_when_holding_drops_immediately(self):
+        """Gọi hook lúc M2 vừa giữ token (hoặc ngay sau đó): token bị hủy, có MESSAGE_DROPPED drop_token."""
+        n = self.c.nodes["M2"]
+        self.c.wait(lambda s: s["M2"]["has_token"], msg="M2 chưa giữ token")
+        n.drop_token()
+        self.c.wait(lambda s: bool(self.c.dropped("drop_token", "M2")), msg="không hủy token")
+        self.assertEqual(self.c.dropped("drop_token", "M2")[0]["message"]["type"], "TOKEN")
+
+    def test_hook_resend_old_token_is_dropped_as_stale(self):
+        self.stale_token_scenario()
+        self.c.nodes["M1"].resend_old_token()
+        self.c.wait(lambda s: bool(self.c.dropped("stale_epoch")), msg="token cũ không bị hủy")
+        self.assertEqual(self.c.dropped("stale_epoch")[0]["message"]["type"], "TOKEN")
+
+    def test_hook_resend_old_token_without_copy_reports_no_old_token(self):
+        fresh = Cluster()
+        try:
+            node = RingNode("M1", fresh.config, fresh.on_event("M1"), db_path=fresh.db("M1"))
+            node.start()
+            fresh.nodes["M1"] = node
+            node.resend_old_token()
+            fresh.wait(lambda s: bool(fresh.dropped("no_old_token", "M1")), msg="thiếu MESSAGE_DROPPED no_old_token")
+        finally:
+            fresh.close()
+
+    def test_hook_crash_on_next_token_stops_node(self):
+        self.c.nodes["M2"].crash_on_next_token(True)
+        self.c.wait(lambda s: s["M2"]["status"] == "CRASHED", msg="M2 không sập")
+        self.assertTrue(self.c.dropped("crashed", "M2"))
+        self.assertEqual(self.c.dropped("crashed", "M2")[0]["message"]["type"], "TOKEN")
+        with self.c.lock:
+            crashed_events = [d for (n, k, d) in self.c.events
+                              if n == "M2" and k == "ROLE_CHANGED" and d.get("status") == "CRASHED"]
+        self.assertTrue(crashed_events, "thiếu ROLE_CHANGED CRASHED")
+
+    def test_hook_crash_on_next_token_false_turns_mode_off(self):
+        n = self.c.nodes["M2"]
+        n.crash_on_next_token(True)
+        n.crash_on_next_token(False)
+        time.sleep(1.0)   # > một vòng token
+        self.assertNotEqual(self.c.snaps()["M2"]["status"], "CRASHED")
+        self.assertFalse(self.c.dropped("crashed", "M2"))
+
+    def test_hook_freeze_drops_incoming_as_frozen(self):
+        self.c.nodes["M2"].freeze(1.0)
+        self.c.wait(lambda s: s["M2"]["frozen"])
+        self.c.wait(lambda s: bool(self.c.dropped("frozen", "M2")), msg="không có MESSAGE_DROPPED frozen")
+        self.assertTrue(self.c.dropped("frozen", "M2"))
+        self.c.wait(lambda s: not s["M2"]["frozen"])
+        self.c.wait_ready()
+
+    def test_hook_isolate_drops_both_directions_and_clears(self):
+        self.c.nodes["M1"].isolate(["M2"])
+        self.c.wait(lambda s: bool(self.c.dropped("isolated", "M1")), msg="không có MESSAGE_DROPPED isolated")
+        dropped = self.c.dropped("isolated", "M1")
+        self.assertTrue(all("M2" in (d["message"].get("from"), d["message"].get("to")) for d in dropped))
+        self.assertEqual(self.c.snaps()["M1"]["isolated"], ["M2"])
+        self.c.nodes["M1"].isolate([])
+        self.c.wait(lambda s: s["M1"]["isolated"] == [], msg="không bỏ cô lập")
+
+    def test_hook_drop_next_rejects_other_types_and_drops_one_message(self):
+        with self.assertRaises(ValueError):
+            self.c.nodes["M1"].drop_next("HEARTBEAT")
+        self.c.nodes["M4"].drop_next("TOKEN_ACK")
+        self.c.wait(lambda s: bool(self.c.dropped("drop_next", "M4")), msg="không bỏ TOKEN_ACK")
+        time.sleep(0.8)
+        self.assertEqual(len(self.c.dropped("drop_next", "M4")), 1, "drop_next chỉ bỏ đúng một message")
+
+
 if __name__ == "__main__":
     unittest.main()
