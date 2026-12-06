@@ -498,6 +498,8 @@ class RingNodeTests(unittest.TestCase):
         for n in ("M2", "M3", "M4"):
             self.c.nodes[n].isolate(["M1"])
         self.c.wait(lambda s: not s["M1"]["can_write"])
+        # Đợi nhóm đa số ổn định (có thể đang đổi epoch/bầu Monitor) rồi mới ghi; tránh flaky.
+        self.c.wait_ready(["M2", "M3", "M4"])
         self.assertEqual(self.c.submit("M1", "DEV-01", "BORROW")["result"], "NO_QUORUM")
         self.assertEqual(self.c.submit("M2", "DEV-01", "BORROW")["result"], "SUCCESS")
         # TH13: bỏ cô lập, M1 vào lại vòng và nhận state mới
