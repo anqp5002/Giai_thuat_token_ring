@@ -594,6 +594,9 @@ class RingNode(FaultHost):
         if self.drop_next_token_in:
             # TH4: nhận rồi hủy. Phải ACK để bên gửi không gửi lại -> token mất thật,
             # Monitor phát hiện bằng TOKEN_TIMEOUT.
+            # Chủ ý (PROTOCOL mục 11): token này đã được lưu bản sao ở _adopt_token_state
+            # phía trên rồi mới ACK; hook chỉ mô phỏng "token biến mất lặng lẽ", bên gửi
+            # không biết để gửi lại hay báo TOKEN_LOST. Không đổi thứ tự lưu-rồi-ACK.
             self.drop_next_token_in = False
             self._send_ack(msg)
             self._dropped("drop_token", msg)

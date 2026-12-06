@@ -332,7 +332,7 @@ Các mã kết quả:
 | `NO_QUORUM` | Không đủ `quorum` node sống |
 
 - `NO_QUORUM` **trả ngay khi bấm** (không vào hàng đợi) và UI khóa nút Mượn/Trả. Khi `can_write` trở lại `true` thì UI mở khóa.
-- Nếu node đã có yêu cầu trong hàng đợi mà mất quorum trước khi token tới, yêu cầu đó cũng trả `NO_QUORUM` khi token tới và không được ghi.
+- Nếu node đã có yêu cầu trong hàng đợi mà mất quorum trước khi token tới, yêu cầu đó trả `NO_QUORUM` **ngay khi node phát hiện mất quorum** (timer) và không được ghi. Không chờ token tới, vì mất quorum thì token có thể không bao giờ tới (TH9: không sinh token mới). Nếu token tới trước thì nó cũng trả `NO_QUORUM` theo cùng quy tắc.
 - Chỗ phải bảo đảm khi code: lưu bản sao cục bộ **trước** khi chuyển token hoặc gửi ACK. Nhờ vậy sau khi một thao tác đã báo `SUCCESS`, state mới có trên ít nhất 2 node; khi đổi epoch, `quorum` phiếu (3 trong 4 node) luôn có ít nhất một phiếu từ node giữ state đó, vì hai tập có kích thước 2 và 3 trong 4 node luôn giao nhau.
 
 **Giới hạn đã thừa nhận:** nếu máy giữ token sập trước khi có ACK thì thao tác đó có thể mất. Người dùng chưa nhận kết quả nên khi node đó mở lại, UI truyền lại `request_id` cũ vào `submit`; `request_id` trùng sẽ bị bỏ qua nên không ghi hai lần (mục 12). Khi node không sập thì UI không cần làm gì thêm, node tự xác định kết quả theo (a) hoặc (b).
@@ -615,6 +615,9 @@ Mô phỏng lỗi ở **tầng ứng dụng** (không cần chặn mạng thật
 | `drop_next(type)` | Bỏ một message `TOKEN` hoặc `TOKEN_ACK` kế tiếp | TH14 |
 
 - Mọi message bị bỏ do chaos hook đều phát sự kiện `MESSAGE_DROPPED` kèm lý do (ví dụ `isolated`, `frozen`, `drop_next`).
+- `drop_token()` ACK token rồi mới hủy (bản sao đã lưu trước khi ACK, mục 6): bên gửi tưởng đã giao xong nên không gửi lại, token mất lặng lẽ và Monitor phát hiện bằng `TOKEN_TIMEOUT` (TH4). Đây là chủ ý.
+- Lý do `MESSAGE_DROPPED` của từng hook: `drop_token` → `drop_token`; `resend_old_token` → bên nhận phát `stale_epoch` (nếu chưa có bản sao thì bên gọi phát `no_old_token`); `crash_on_next_token` → `crashed`; `freeze` → `frozen`; `isolate` → `isolated`; `drop_next` → `drop_next`.
+- Trạng thái `CRASHED` (trong `ROLE_CHANGED` và `snapshot()["status"]`) chỉ xuất hiện khi chaos (`crash_on_next_token`) hoặc node tự dừng vì lỗi lưu trữ; nó **không** thuộc ba trạng thái giao thức ở mục 9 và `fault.py` không dùng.
 - Dừng node hẳn (TH6, TH8, TH9, TH10) là tắt tiến trình, không cần hook.
 
 ## 12. API RingNode và Storage
