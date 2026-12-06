@@ -23,6 +23,19 @@ CARD = "#ffffff"
 INK = "#14233c"
 MUTED = "#526480"
 LOG_LIMIT = 2000
+LOG_FILTER_TOKENS = {
+    "ELECTION": ("ELECTION", "COORDINATOR"),
+    "JOIN": ("JOIN", "STATE_SYNC"),
+    "TOKEN": ("TOKEN",),
+}
+
+
+def matches_log_filter(selected: str, event_type: str) -> bool:
+    """Kiểm tra loại sự kiện có khớp bộ lọc nhật ký đang chọn hay không."""
+    if selected == "Tất cả":
+        return True
+    tokens = LOG_FILTER_TOKENS.get(selected, (selected,))
+    return any(token in event_type for token in tokens)
 
 
 class DemoRing:
@@ -398,17 +411,18 @@ class RingView(ttk.Frame):
             self.table.item(device, values=(device, name, label, owner or "—"))
 
     def update_snapshot(self, snapshot):
-        self.update_inventory(snapshot["state"])
+        snapshot = snapshot or {}
+        self.update_inventory(snapshot.get("state", {}))
         holder = snapshot.get("holder")
         caption = f"Vị trí token gần nhất mà {self.local_id} biết: {holder or 'chưa rõ'}"
         if holder != self._last_target or caption != self._token_caption:
             self._token_caption = caption
             self._last_target = holder
             self._highlight_token()
-        alive = set(snapshot["members_alive"])
+        alive = set(snapshot.get("members_alive", []))
         for node in self.members:
             self.update_connection(node, "Đang hoạt động" if node in alive else "Không thấy")
-        self.can_write = snapshot["can_write"]
+        self.can_write = snapshot.get("can_write", False)
         if self.observer:
             access = "Cho phép mượn/trả" if self.can_write else "Chỉ xem"
             self.summary.set(
@@ -489,8 +503,7 @@ class RingView(ttk.Frame):
                 self._append_log(self.system_log, line)
 
     def _matches_filter(self, event_type):
-        selected = self.log_filter.get()
-        return selected == "Tất cả" or selected in event_type
+        return matches_log_filter(self.log_filter.get(), event_type)
 
     def _refresh_system_log(self, _event=None):
         self.system_log.configure(state="normal")
@@ -595,26 +608,45 @@ def run_network(root, node_id, config, observer):
     ttk.Button(view, text="Giả lập sự cố",
                command=lambda: open_chaos_panel(view, node)).pack(anchor="w", pady=(8, 0))
 
+    after_id = [None]
+    closed = [False]
+
     def tick():
-        view.update_snapshot(node.snapshot())
-        for _ in range(100):
-            try:
-                kind, data = events.get_nowait()
-            except Empty:
-                break
-            message = data.get("message", data)
-            event_type = message.get("type", kind)
-            if event_type == "HEARTBEAT":
-                continue
-            view.write_log(f"{kind} {json.dumps(data, ensure_ascii=False)}",
-                           node=node_id, event_type=event_type)
-        root.after(150, tick)
+        if closed[0]:
+            return
+        try:
+            view.update_snapshot(node.snapshot())
+            for _ in range(100):
+                try:
+                    kind, data = events.get_nowait()
+                except Empty:
+                    break
+                message = data.get("message", data)
+                event_type = message.get("type", kind)
+                if event_type == "HEARTBEAT":
+                    continue
+                view.write_log(f"{kind} {json.dumps(data, ensure_ascii=False)}",
+                               node=node_id, event_type=event_type)
+            if not closed[0]:
+                after_id[0] = root.after(150, tick)
+        except tk.TclError:
+            pass
 
     def close():
+        closed[0] = True
+        if after_id[0] is not None:
+            try:
+                root.after_cancel(after_id[0])
+            except tk.TclError:
+                pass
+            after_id[0] = None
         try:
             node.stop()
         finally:
-            root.destroy()
+            try:
+                root.destroy()
+            except tk.TclError:
+                pass
 
     try:
         node.start()
