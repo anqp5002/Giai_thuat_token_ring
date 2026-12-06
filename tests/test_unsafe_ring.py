@@ -22,7 +22,7 @@ class UnsafeRingTests(unittest.TestCase):
             results = [future.result(timeout=10) for future in futures]
 
         successes = [result for result in results if result["result"] == "SUCCESS"]
-        print(f"TH3 (Tắt Token Ring): {len(successes)} SUCCESS", flush=True)
+        print(f"TH3 (tat Token Ring): {len(successes)} SUCCESS", flush=True)
         self.assertGreater(len(successes), 1)
         snapshot = ring.snapshot()
         self.assertCountEqual(
