@@ -19,6 +19,7 @@ import json
 import os
 import queue
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -32,13 +33,17 @@ from fault import (
     FaultHost,
     FaultManager,
 )
-from storage import Storage
+from storage import InvalidStorageInput, Storage
 
 ACTIONS = ("BORROW", "RETURN")
 RECENT_KEYS = ("request_id", "node_id", "device_id", "action", "result", "loan_id")
 LOOP_INTERVAL = 0.02
 CONNECT_TIMEOUT = 0.5
 SEND_QUEUE_LIMIT = 200
+
+
+class _StorageWriteError(RuntimeError):
+    """An accepted replica could not be persisted by this node."""
 
 
 def load_config(path):
@@ -203,7 +208,6 @@ class _Request:
         self.epoch = None       # epoch của token lúc ghi
         self.seq = None         # seq của lần chuyển token mang state mới
         self.result = None
-        self.submitted_seq = None
 
 
 class RingNode(FaultHost):
@@ -239,7 +243,6 @@ class RingNode(FaultHost):
         self.last_token = None       # bản sao token cuối cùng đã giữ (cho resend_old_token)
         self.holder = None
         self.requests = {}           # request_id -> _Request (chỉ yêu cầu của node này)
-        self.saved_request_ids = set()
         self.storage = None
 
         # Chaos
@@ -292,6 +295,10 @@ class RingNode(FaultHost):
         """Gửi yêu cầu BORROW/RETURN. Trả Future[dict] {"request_id", "result"}."""
         if action not in ACTIONS:
             raise ValueError(f"action phải là BORROW hoặc RETURN, không phải {action!r}")
+        if not isinstance(device_id, str) or not device_id.strip():
+            raise ValueError("device_id phải là chuỗi có nội dung")
+        if request_id is not None and (not isinstance(request_id, str) or not request_id.strip()):
+            raise ValueError("request_id phải là chuỗi có nội dung")
         fut = concurrent.futures.Future()
         rid = request_id or new_request_id()
         self.inbox.put(("submit", (rid, device_id, action, fut)))
@@ -358,7 +365,7 @@ class RingNode(FaultHost):
             print(f"[{self.node_id}] on_event lỗi: {exc!r}", file=sys.stderr)
 
     def persist_protocol(self, promised_epoch, monitor):
-        self._save_state(seq=-1, epoch=promised_epoch, monitor=monitor)
+        self._write_state(self.state, self.state_version, promised_epoch, monitor, -1)
 
     def local_replica(self):
         return {
@@ -379,23 +386,22 @@ class RingNode(FaultHost):
 
     def install_token(self, epoch, seq, holder, monitor, state_version, state, recent_requests):
         """Monitor sinh token mới sau khi đủ phiếu (mục 7)."""
-        self.token = {
+        token = {
             "type": "TOKEN", "from": self.node_id, "to": self.node_id, "epoch": epoch,
             "lamport": self.lamport, "msg_id": str(uuid.uuid4()),
             "seq": seq, "holder": holder, "monitor": monitor,
             "state_version": state_version, "state": copy.deepcopy(state),
             "recent_requests": protocol_recent(recent_requests),
         }
+        self._adopt_token_state(token, seq=seq)
+        self.token = token
         self.pending_ack = None
         self.holder = self.node_id
-        self._adopt_token_state(self.token, seq=seq)
         self.pass_at = self.clock() + self.pass_delay
         self.emit("TOKEN", self._token_event("created", self.token))
 
     def apply_state_sync(self, state_version, state, recent_requests):
-        self._set_replica(state_version, state, recent_requests)
-        self._save_state(seq=-1)
-        self._save_recent()
+        self._persist_replica(state_version, state, recent_requests, seq=-1)
 
     def set_token_monitor(self, monitor):
         if self.token is not None:
@@ -426,7 +432,6 @@ class RingNode(FaultHost):
             self.state = data["state"]
             self.state_version = data["state_version"]
             self.recent_requests = protocol_recent(data["request_results"])[-RECENT_REQUESTS_LIMIT:]
-            self.saved_request_ids = {r["request_id"] for r in data["request_results"]}
             # monitor đã lưu có thể đã cũ; node khởi động ở SYNCING và học monitor qua STATE_SYNC
             # hoặc bầu cử. Truyền None để điều kiện khởi động lạnh (mục 9) hoạt động.
             self.fault.start(promised_epoch=data["promised_epoch"], monitor=None)
@@ -448,15 +453,32 @@ class RingNode(FaultHost):
                         item = self.inbox.get_nowait()
                     except queue.Empty:
                         item = None
-                self._on_timer(self.clock())
+                try:
+                    self._on_timer(self.clock())
+                except ValueError as exc:
+                    # Lỗi kiểm tra state do chính node tạo cần dừng node an toàn.
+                    self._stop_on_worker_error("local_state_error", exc)
+                    break
                 self._update_snapshot()
+        except (sqlite3.Error, _StorageWriteError) as exc:
+            self._stop_on_worker_error("storage_error", exc)
         finally:
             for req in list(self.requests.values()):
+                self.emit("REQUEST_CANCELLED", {"node_id": self.node_id, "request_id": req.request_id})
                 for fut in req.futures:
                     if not fut.done():
                         fut.cancel()
             if self.storage is not None:
                 self.storage.close()
+
+    def _stop_on_worker_error(self, reason, exc):
+        self.crashed = True
+        self.discard_token()
+        self._update_snapshot()
+        self.emit("ROLE_CHANGED", {"node_id": self.node_id, "status": "CRASHED",
+                                   "monitor": self.fault.monitor, "reason": reason})
+        print(f"[{self.node_id}] {reason}: {exc}", file=sys.stderr)
+        self.stop()
 
     def _dispatch(self, item):
         kind, payload = item
@@ -565,23 +587,26 @@ class RingNode(FaultHost):
         if self.token is not None:
             self._dropped("already_holding", msg)
             return
+        token = copy.deepcopy(msg)
+        token["recent_requests"] = protocol_recent(msg.get("recent_requests"))
+        self._adopt_token_state(token, seq=seq)  # Commit SQLite before accepting or acknowledging.
+        self.max_seq_seen = seq
         if self.drop_next_token_in:
             # TH4: nhận rồi hủy. Phải ACK để bên gửi không gửi lại -> token mất thật,
             # Monitor phát hiện bằng TOKEN_TIMEOUT.
             self.drop_next_token_in = False
-            self.max_seq_seen = seq
             self._send_ack(msg)
             self._dropped("drop_token", msg)
             return
-        self.max_seq_seen = seq
-        self.token = copy.deepcopy(msg)
-        self.token["recent_requests"] = protocol_recent(msg.get("recent_requests"))
+        self.token = token
         self.holder = self.node_id
-        self._adopt_token_state(self.token, seq=seq)   # lưu bản sao TRƯỚC khi ACK (mục 6)
         self._send_ack(msg)
         self.fault.on_token_received(epoch, seq, now)
         self.pass_at = now + self.pass_delay
-        self.emit("TOKEN", self._token_event("received", self.token))
+        event = self._token_event("received", self.token)
+        event["monotonic_time"] = now
+        event["monitor"] = self.fault.monitor
+        self.emit("TOKEN", event)
 
     def _on_token_ack(self, msg, now):
         if not self.fault.check_epoch(msg):
@@ -598,9 +623,7 @@ class RingNode(FaultHost):
 
     def _adopt_token_state(self, token, seq):
         """Nhận state trong token làm bản sao cục bộ, lưu SQLite, giải quyết yêu cầu theo (b)."""
-        self._set_replica(token["state_version"], token["state"], token["recent_requests"])
-        self._save_state(seq=seq, epoch=token["epoch"])
-        self._save_recent()
+        self._persist_replica(token["state_version"], token["state"], token["recent_requests"], seq)
         done = {r["request_id"]: r for r in token["recent_requests"]}
         for req in list(self.requests.values()):
             if req.phase != "written":
@@ -643,33 +666,37 @@ class RingNode(FaultHost):
             for req in queued:
                 self._finish(req, "NO_QUORUM")
             return
-        recent = token["recent_requests"]
+        state = copy.deepcopy(token["state"])
+        version = token["state_version"]
+        recent = protocol_recent(token["recent_requests"])
+        known = {row["request_id"]: row for row in recent}
+        written = []
         for req in queued:
-            old = next((r for r in recent if r["request_id"] == req.request_id), None)
+            old = known.get(req.request_id)
             if old is not None:
                 self._finish(req, old["result"])          # (b): không ghi lại
                 continue
-            result, loan_id = self._apply(token["state"], req)
+            self.emit("REQUEST_ENTER_CS", {
+                "node_id": self.node_id, "request_id": req.request_id,
+                "epoch": token["epoch"], "seq": token["seq"], "monotonic_time": self.clock(),
+            })
+            result, loan_id = self._apply(state, req)
             if result == "SUCCESS":
-                token["state_version"] += 1
+                version += 1
             recent.append({
                 "request_id": req.request_id, "node_id": self.node_id, "device_id": req.device_id,
                 "action": req.action, "result": result, "loan_id": loan_id,
+                "state_version": version,
+                "request_payload": {"device_id": req.device_id, "action": req.action},
             })
             del recent[:-RECENT_REQUESTS_LIMIT]
+            written.append((req, result))
+        if not written:
+            return
+        self._persist_replica(version, state, recent, seq=token["seq"])
+        token.update(state=state, state_version=version, recent_requests=protocol_recent(recent))
+        for req, result in written:
             req.phase, req.result, req.epoch, req.seq = "written", result, token["epoch"], None
-            if self.storage is not None:
-                try:
-                    self.storage.save_request(
-                        req.request_id, self.node_id, req.device_id, req.action, result,
-                        token["state_version"],
-                        request_payload={"device_id": req.device_id, "action": req.action},
-                        loan_id=loan_id)
-                    self.saved_request_ids.add(req.request_id)
-                except ValueError as exc:
-                    print(f"[{self.node_id}] save_request lỗi: {exc}", file=sys.stderr)
-        self._set_replica(token["state_version"], token["state"], recent)
-        self._save_state(seq=token["seq"], epoch=token["epoch"])  # lưu trước khi chuyển token
 
     def _apply(self, state, req):
         dev = state.get(req.device_id)
@@ -707,17 +734,19 @@ class RingNode(FaultHost):
         if existing is not None:
             existing.futures.append(fut)   # cùng request_id đang chờ -> cùng kết quả
             return
-        done = next((r for r in self.recent_requests if r["request_id"] == rid), None)
-        if done is not None:
-            self._resolve(fut, rid, done["result"])  # đã ghi từ trước (gửi lại sau khi sập)
-            return
-        if self.crashed or not self.fault.can_write(self.clock()):
+        now = self.clock()
+        if self.crashed or not self.fault.can_write(now):
             self._resolve(fut, rid, "NO_QUORUM")       # trả ngay khi bấm, không vào hàng đợi
             return
         req = _Request(rid, device_id, action)
         req.futures.append(fut)
-        req.submitted_seq = self.max_seq_seen
         self.requests[rid] = req
+        # Check retries against the held token, not against a possibly outdated local replica.
+        self.emit("REQUEST_QUEUED", {
+            "node_id": self.node_id, "request_id": rid,
+            "epoch": self.fault.promised_epoch, "max_seq_seen": self.max_seq_seen,
+            "monotonic_time": now,
+        })
 
     def _finish(self, req, result):
         self.requests.pop(req.request_id, None)
@@ -768,38 +797,27 @@ class RingNode(FaultHost):
                 "holder": token.get("holder"), "monitor": token.get("monitor"),
                 "state_version": token["state_version"]}
 
-    def _set_replica(self, version, state, recent, emit=True):
+    def _write_state(self, state, version, epoch, monitor, seq, *, recent_requests=None):
+        try:
+            self.storage.save_state(state, version, epoch, monitor, seq, recent_requests=recent_requests)
+        except InvalidStorageInput:
+            raise
+        except ValueError as exc:
+            # Allow a persistence conflict to reach the worker's controlled shutdown.
+            raise _StorageWriteError(str(exc)) from exc
+
+    def _persist_replica(self, version, state, recent, seq):
+        self._write_state(
+            state, version, self.fault.promised_epoch, self.fault.monitor, seq,
+            recent_requests=recent,
+        )
         changed = version != self.state_version or state != self.state
         self.state = copy.deepcopy(state)
         self.state_version = version
         self.recent_requests = protocol_recent(recent)[-RECENT_REQUESTS_LIMIT:]
-        if changed and emit:
+        if changed:
             self.emit("STATE_CHANGED", {"node_id": self.node_id, "state_version": version,
                                         "state": copy.deepcopy(self.state)})
-
-    def _save_state(self, seq, epoch=None, monitor=None):
-        if self.storage is None:
-            return
-        try:
-            self.storage.save_state(
-                self.state, self.state_version,
-                self.fault.promised_epoch if epoch is None else max(epoch, self.fault.promised_epoch),
-                self.fault.monitor if monitor is None else monitor, seq)
-        except ValueError as exc:
-            print(f"[{self.node_id}] save_state lỗi: {exc}", file=sys.stderr)
-
-    def _save_recent(self):
-        if self.storage is None:
-            return
-        for r in self.recent_requests:
-            if r["request_id"] in self.saved_request_ids:
-                continue
-            try:
-                self.storage.save_request(r["request_id"], r["node_id"], r["device_id"], r["action"],
-                                          r["result"], None, loan_id=r.get("loan_id"))
-            except ValueError as exc:
-                print(f"[{self.node_id}] save_request lỗi: {exc}", file=sys.stderr)
-            self.saved_request_ids.add(r["request_id"])
 
     def _update_snapshot(self):
         now = self.clock()
