@@ -47,6 +47,59 @@ class DemoRingTests(unittest.TestCase):
         self.assertEqual(demo.state[device]["status"], "BORROWED")
         self.assertEqual(demo.state[device]["by"], MEMBERS[-1])
 
+    def test_demo_fault_scenarios_th4_to_th14(self):
+        demo = DemoRing()
+        # TH4: drop_token -> recovers at epoch 2 after 3 steps
+        demo.drop_token()
+        self.assertTrue(demo.token_lost)
+        for _ in range(3):
+            demo.step()
+        self.assertFalse(demo.token_lost)
+        self.assertEqual(demo.epoch, 2)
+
+        # TH8: kill Monitor M4 -> elects M3, still has quorum (3/4)
+        demo.kill_node("M4")
+        self.assertEqual(demo.monitor, "M3")
+        self.assertTrue(demo.can_write())
+
+        # TH9: kill M2 -> 2/4 loses quorum, submit rejected immediately
+        demo.kill_node("M2")
+        self.assertFalse(demo.can_write())
+        fut = demo.submit("M1", "DEV-01", True)
+        self.assertFalse(fut.result(timeout=1))
+
+        # TH10: revive M2 -> restores quorum 3/4
+        demo.revive_node("M2")
+        self.assertTrue(demo.can_write())
+
+        # TH11: freeze M2 for 2 steps -> auto-revives after 2 steps
+        demo.freeze_node("M2", steps=2)
+        self.assertNotIn("M2", demo.alive)
+        demo.step()
+        demo.step()
+        self.assertIn("M2", demo.alive)
+
+        # TH12 & TH13: partition 2-2 locks write, heal restores write
+        demo.reset_all()
+        demo.partition_2_2()
+        self.assertFalse(demo.can_write())
+        demo.heal_partition()
+        self.assertTrue(demo.can_write())
+
+        # TH14: drop_next_ack keeps same seq
+        seq_before = demo.seq
+        demo.drop_next_ack_once()
+        demo.step()
+        self.assertEqual(demo.seq, seq_before)
+
+        # TH7: crash_on_next_token kills target when token arrives
+        demo.reset_all()
+        demo.holder = "M1"
+        demo.crash_on_next_token("M2")
+        demo.step()
+        self.assertNotIn("M2", demo.alive)
+        self.assertTrue(demo.token_lost)
+
 
 class LogFilterTests(unittest.TestCase):
     def test_all_filter_matches_everything(self):

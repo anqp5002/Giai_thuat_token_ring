@@ -52,7 +52,7 @@ def matches_log_filter(selected: str, event_type: str) -> bool:
 
 
 class DemoRing:
-    """Mô phỏng tầng gửi bằng hàng đợi, mỗi bước giao đúng một gói."""
+    """Mô phỏng vòng 4 máy trên một tiến trình, hỗ trợ giả lập đầy đủ TH1–TH14."""
 
     def __init__(self):
         self.state = {
@@ -60,10 +60,58 @@ class DemoRing:
         }
         self.pending = {node: deque() for node in MEMBERS}
         self.seq = 0
+        self.epoch = 1
         self.unsafe_mode = False
+        self.alive = set(MEMBERS)
+        self.isolated = set()
+        self.monitor = MEMBERS[-1]
+        self.holder = MEMBERS[0]
+        self.quorum = len(MEMBERS) // 2 + 1
+        self.token_lost = False
+        self.recover_countdown = 0
+        self.crash_on_next = set()
+        self.frozen_steps = {}
+        self.drop_next_ack = False
+        self.events = deque()
+
+    def _log(self, event_type: str, text: str, node: str | None = None):
+        self.events.append((event_type, text, node))
+
+    def pop_events(self):
+        items = list(self.events)
+        self.events.clear()
+        return items
+
+    def active_ring(self) -> list[str]:
+        return [node for node in MEMBERS if node in self.alive and node not in self.isolated]
+
+    def can_write(self) -> bool:
+        return len(self.active_ring()) >= self.quorum
+
+    def _reject_all_pending(self):
+        for node in MEMBERS:
+            while self.pending[node]:
+                _, _, fut = self.pending[node].popleft()
+                if not fut.done():
+                    fut.set_result(False)
+
+    def _elect_monitor(self):
+        ring = self.active_ring()
+        if len(ring) >= self.quorum:
+            new_mon = ring[-1]
+            self.monitor = new_mon
+            self._log("ELECTION", f"ELECTION vòng {ring} → đủ {len(ring)}/{len(MEMBERS)} phiếu")
+            self._log("COORDINATOR", f"COORDINATOR: bầu {new_mon} làm Monitor mới", node=new_mon)
+        else:
+            self.monitor = None
+            self._log("ELECTION", f"ELECTION thất bại: chỉ có {len(ring)}/{len(MEMBERS)} máy (cần {self.quorum})")
 
     def submit(self, node: str, device: str, borrow: bool) -> Future[bool]:
         future = Future()
+        if not self.can_write() or node not in self.active_ring():
+            future.set_result(False)
+            self._log("QUORUM_CHANGED", f"{node} bị từ chối ({device}): NO_QUORUM", node=node)
+            return future
         self.pending[node].append((device, borrow, future))
         return future
 
@@ -78,19 +126,215 @@ class DemoRing:
             results[node] = ok
         return results
 
+    def drop_token(self):
+        """TH4: Hủy Token khỏi vòng, Monitor sẽ đổi epoch tạo lại sau 3 nhịp."""
+        self.token_lost = True
+        self.holder = None
+        self.recover_countdown = 3
+        self._log("TOKEN", "TH4: Đã hủy Token (drop_token) — chờ Monitor phát hiện TOKEN_TIMEOUT")
+
+    def resend_old_token(self):
+        """TH5: Gửi lại Token mang epoch cũ -> bị từ chối (stale_epoch)."""
+        old_epoch = max(0, self.epoch - 1)
+        self._log(
+            "TOKEN",
+            f"TH5: MESSAGE_DROPPED (stale_epoch) — Token epoch {old_epoch} bị hủy (epoch hiện hành: {self.epoch})",
+        )
+
+    def kill_node(self, node: str):
+        """TH6/TH8/TH9: Tắt một máy khỏi vòng."""
+        if node not in self.alive:
+            return
+        self.alive.discard(node)
+        self.crash_on_next.discard(node)
+        self.frozen_steps.pop(node, None)
+        self._log("ROLE_CHANGED", f"Máy {node} tắt (NODE_DEAD) — còn {len(self.active_ring())}/{len(MEMBERS)} máy", node=node)
+        if self.holder == node:
+            self.token_lost = True
+            self.holder = None
+            self.recover_countdown = 2
+            self._log("TOKEN", f"TOKEN_LOST: {node} sập khi đang giữ Token → chờ phục hồi epoch mới", node=node)
+        if self.monitor == node:
+            self._elect_monitor()
+        if not self.can_write():
+            self._reject_all_pending()
+            self._log("QUORUM_CHANGED", f"KHÓA GHI (NO_QUORUM): chỉ còn {len(self.active_ring())}/{len(MEMBERS)} máy")
+
+    def revive_node(self, node: str):
+        """TH10: Bật lại máy đã tắt -> JOIN_REQUEST -> STATE_SYNC -> ACTIVE."""
+        self.alive.add(node)
+        self.isolated.discard(node)
+        self.crash_on_next.discard(node)
+        self.frozen_steps.pop(node, None)
+        self._log("JOIN_REQUEST", f"{node} gửi JOIN_REQUEST xin gia nhập vòng", node=node)
+        if self.monitor is None and self.can_write():
+            self._elect_monitor()
+        if self.monitor is not None:
+            self._log(
+                "STATE_SYNC",
+                f"Monitor {self.monitor} gửi STATE_SYNC (epoch {self.epoch}) cho {node} → {node} trở lại ACTIVE",
+                node=node,
+            )
+        if self.token_lost and self.can_write() and self.recover_countdown <= 0:
+            self.recover_countdown = 1
+
+    def crash_on_next_token(self, node: str):
+        """TH7: Đánh dấu máy sẽ tự sập ngay khi nhận Token tiếp theo."""
+        self.crash_on_next.add(node)
+        self._log("ROLE_CHANGED", f"TH7: Bật chế độ tự sập khi nhận Token trên {node}", node=node)
+
+    def freeze_node(self, node: str, steps: int = 4):
+        """TH11: Đóng băng máy trong vài nhịp rồi tự tỉnh lại và REJOINING."""
+        if node not in self.alive:
+            return
+        self.alive.discard(node)
+        self.frozen_steps[node] = max(1, int(steps))
+        self._log("ROLE_CHANGED", f"TH11: Đóng băng {node} trong {steps} nhịp (vượt NODE_DEAD)", node=node)
+        if self.holder == node:
+            self.token_lost = True
+            self.holder = None
+            self.recover_countdown = 2
+        if self.monitor == node:
+            self._elect_monitor()
+        if not self.can_write():
+            self._reject_all_pending()
+
+    def partition_3_1(self, lonely: str = "M1"):
+        """TH12 (3-1): Cô lập 1 máy khỏi 3 máy còn lại."""
+        self.isolated = {lonely}
+        self._log("QUORUM_CHANGED", f"TH12 (3–1): Cô lập {lonely} khỏi nhóm 3 máy còn lại", node=lonely)
+        if self.holder == lonely:
+            self.token_lost = True
+            self.holder = None
+            self.recover_countdown = 2
+        if self.monitor == lonely:
+            self._elect_monitor()
+
+    def partition_2_2(self):
+        """TH12 (2-2): Chia mạng 2-2 -> cả hai nhóm đều không đủ quorum 3/4."""
+        self.isolated = {"M3", "M4"}
+        self._reject_all_pending()
+        self._log("QUORUM_CHANGED", "TH12 (2–2): Chia mạng {M1, M2} | {M3, M4} — KHÓA GHI (2/4 < 3)")
+
+    def heal_partition(self):
+        """TH13: Hợp nhất mạng (bỏ cô lập)."""
+        if not self.isolated:
+            return
+        healed = sorted(self.isolated)
+        self.isolated.clear()
+        self._log("JOIN_REQUEST", f"TH13: Hợp nhất mạng — {', '.join(healed)} gửi JOIN_REQUEST → STATE_SYNC (epoch {self.epoch})")
+        if self.monitor is None and self.can_write():
+            self._elect_monitor()
+        if self.token_lost and self.can_write():
+            self.recover_countdown = 1
+
+    def drop_next_ack_once(self):
+        """TH14: Bỏ TOKEN_ACK kế tiếp để minh họa gửi lại cùng seq, không tạo 2 Token."""
+        self.drop_next_ack = True
+        self._log("TOKEN", "TH14: Đã bật bỏ TOKEN_ACK kế tiếp (drop_next)")
+
+    def reset_all(self):
+        """Khôi phục đủ 4 máy về trạng thái bình thường."""
+        self.alive = set(MEMBERS)
+        self.isolated.clear()
+        self.crash_on_next.clear()
+        self.frozen_steps.clear()
+        self.drop_next_ack = False
+        self.monitor = MEMBERS[-1]
+        self.token_lost = False
+        self.recover_countdown = 0
+        self.holder = MEMBERS[0]
+        self._log("ROLE_CHANGED", "Đã khôi phục đủ 4 máy ACTIVE (Monitor M4)")
+
+    def snapshot_dict(self, local_id: str) -> dict:
+        ring = self.active_ring()
+        return {
+            "node_id": local_id,
+            "status": "ACTIVE" if local_id in ring else ("ISOLATED" if local_id in self.isolated else "OFFLINE"),
+            "monitor": self.monitor,
+            "epoch": self.epoch,
+            "holder": self.holder,
+            "members_alive": ring,
+            "isolated": sorted(self.isolated),
+            "can_write": self.can_write(),
+            "max_seq_seen": self.seq,
+            "state": deepcopy(self.state),
+        }
+
     def step(self):
-        sender = MEMBERS[self.seq % len(MEMBERS)]
+        # 1. Đếm ngược máy đang đóng băng (TH11)
+        for node in list(self.frozen_steps):
+            self.frozen_steps[node] -= 1
+            if self.frozen_steps[node] <= 0:
+                del self.frozen_steps[node]
+                self._log("JOIN_REQUEST", f"TH11: {node} hết đóng băng → chuyển REJOINING, bỏ Token cũ", node=node)
+                self.revive_node(node)
+
+        ring = self.active_ring()
+
+        # 2. Phục hồi Token mất bằng đổi Epoch (TH4 / TH7)
+        if self.token_lost:
+            if self.can_write() and self.monitor is not None:
+                self.recover_countdown -= 1
+                if self.recover_countdown <= 0:
+                    self.epoch += 1
+                    self.seq = 0
+                    self.token_lost = False
+                    self.holder = self.monitor
+                    self._log(
+                        "TOKEN",
+                        f"EPOCH_PROPOSE/VOTE đủ {len(ring)}/{len(MEMBERS)} phiếu → Monitor {self.monitor} tạo Token mới (epoch {self.epoch}, seq 0)",
+                        node=self.monitor,
+                    )
+                    return self.monitor, self.monitor, {"seq": self.seq, "epoch": self.epoch}
+            return None, None, {"seq": self.seq, "epoch": self.epoch}
+
+        if not ring:
+            self.holder = None
+            return None, None, {"seq": self.seq, "epoch": self.epoch}
+
+        # 3. Giả lập mất ACK (TH14): gửi lại đúng seq cũ, bên nhận bỏ bản trùng và gửi lại ACK
+        if self.drop_next_ack:
+            self.drop_next_ack = False
+            sender = self.holder if self.holder in ring else ring[0]
+            target = ring[(ring.index(sender) + 1) % len(ring)] if len(ring) > 1 else sender
+            self._log(
+                "TOKEN",
+                f"TH14: Mất TOKEN_ACK (#{self.seq}) từ {target} → {sender} gửi lại đúng seq #{self.seq} → {target} bỏ bản trùng & gửi lại ACK",
+                node=target,
+            )
+            return sender, target, {"seq": self.seq, "epoch": self.epoch}
+
+        # 4. Chuyền Token theo vòng các máy còn sống (giữ y nguyên thứ tự M1->M2->M3->M4 khi đủ 4 máy)
+        if self.holder in ring:
+            sender = self.holder
+            target = ring[(ring.index(sender) + 1) % len(ring)]
+        else:
+            sender = ring[self.seq % len(ring)]
+            target = ring[(self.seq + 1) % len(ring)]
         self.seq += 1
-        target = MEMBERS[self.seq % len(MEMBERS)]
+        self.holder = target
+
+        # 5. Nếu target bật tự sập khi nhận Token (TH7)
+        if target in self.crash_on_next:
+            self.crash_on_next.discard(target)
+            self._log("TOKEN", f"TH7: {target} vừa nhận TOKEN #{self.seq} thì sập ngay!", node=target)
+            self.kill_node(target)
+            return sender, None, {"seq": self.seq, "epoch": self.epoch}
+
+        # 6. Xử lý hàng đợi Mượn/Trả (chỉ ghi khi đủ quorum)
         if self.pending[target]:
             device, borrow, future = self.pending[target].popleft()
-            entry = self.state[device]
-            accepted = entry["status"] == "AVAILABLE" if borrow else entry["by"] == target
-            if accepted:
-                entry.update(status="BORROWED" if borrow else "AVAILABLE",
-                             by=target if borrow else None)
-            future.set_result(accepted)
-        return sender, target, {"seq": self.seq}
+            if not self.can_write():
+                future.set_result(False)
+            else:
+                entry = self.state[device]
+                accepted = entry["status"] == "AVAILABLE" if borrow else entry["by"] == target
+                if accepted:
+                    entry.update(status="BORROWED" if borrow else "AVAILABLE",
+                                 by=target if borrow else None)
+                future.set_result(accepted)
+        return sender, target, {"seq": self.seq, "epoch": self.epoch}
 
 
 class RingView(ttk.Frame):
@@ -924,6 +1168,54 @@ def run_network(root, node_id, config, observer):
         raise
 
 
+def open_demo_chaos_panel(view, demo, on_refresh):
+    """Bảng giả lập sự cố TH4–TH14 ngay trong chế độ mô phỏng 1 cửa sổ."""
+    existing = getattr(view, "demo_chaos_window", None)
+    if existing is not None and existing.winfo_exists():
+        existing.deiconify()
+        existing.lift()
+        existing.focus_set()
+        return
+
+    window = tk.Toplevel(view)
+    view.demo_chaos_window = window
+    window.title("Giả lập sự cố (Mô phỏng TH4–TH14)")
+    panel = ttk.Frame(window, padding=14)
+    panel.pack(fill="both", expand=True)
+
+    status = tk.StringVar(value="Chọn máy mục tiêu rồi bấm sự cố cần minh họa.")
+    ttk.Label(panel, textvariable=status, wraplength=340).pack(anchor="w", pady=(0, 8))
+
+    target_row = ttk.Frame(panel)
+    target_row.pack(fill="x", pady=(0, 8))
+    ttk.Label(target_row, text="Máy mục tiêu:").pack(side="left", padx=(0, 6))
+    target_var = tk.StringVar(value="M2")
+    ttk.Combobox(target_row, values=MEMBERS, textvariable=target_var,
+                 state="readonly", width=8).pack(side="left")
+
+    def run_action(label, func):
+        func()
+        status.set(f"Đã kích hoạt: {label}")
+        on_refresh()
+
+    buttons = (
+        ("TH4 · Hủy Token (Monitor đổi epoch tạo lại)", lambda: demo.drop_token()),
+        ("TH5 · Gửi lại Token epoch cũ (bị hủy)", lambda: demo.resend_old_token()),
+        ("TH6/TH8/TH9 · Tắt máy đã chọn", lambda: demo.kill_node(target_var.get())),
+        ("TH7 · Tự sập ngay khi nhận Token (máy đã chọn)", lambda: demo.crash_on_next_token(target_var.get())),
+        ("TH10 · Bật lại máy đã chọn (Rejoin)", lambda: demo.revive_node(target_var.get())),
+        ("TH11 · Đóng băng máy đã chọn (4 nhịp)", lambda: demo.freeze_node(target_var.get(), 4)),
+        ("TH12 · Chia mạng 3–1 (cô lập máy đã chọn)", lambda: demo.partition_3_1(target_var.get())),
+        ("TH12 · Chia mạng 2–2 (khóa ghi cả 2 bên)", lambda: demo.partition_2_2()),
+        ("TH13 · Hợp nhất mạng (bỏ cô lập)", lambda: demo.heal_partition()),
+        ("TH14 · Bỏ TOKEN_ACK kế tiếp", lambda: demo.drop_next_ack_once()),
+        ("↺ Khôi phục đủ 4 máy bình thường", lambda: demo.reset_all()),
+    )
+    for label, action in buttons:
+        ttk.Button(panel, text=label,
+                   command=lambda lbl=label, act=action: run_action(lbl, act)).pack(fill="x", pady=2)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Token Ring dashboard")
     parser.add_argument("--node", default="M1", help="Local node ID")
@@ -1004,6 +1296,17 @@ def main():
         variable=unsafe_var,
         command=toggle_unsafe,
     ).pack(side="left")
+
+    def refresh_demo_view():
+        view.update_snapshot(demo.snapshot_dict(args.node))
+        for event_type, text, ev_node in demo.pop_events():
+            view.write_log(text, node=ev_node, event_type=event_type)
+
+    ttk.Button(
+        sim_bar,
+        text="Giả lập sự cố",
+        command=lambda: open_demo_chaos_panel(view, demo, refresh_demo_view),
+    ).pack(side="left", padx=(8, 0))
     ttk.Button(
         sim_bar,
         text="4 máy bấm Mượn cùng lúc (TH3)",
@@ -1027,13 +1330,18 @@ def main():
     sim_speed_box.bind("<<ComboboxSelected>>", on_sim_speed_change)
     ttk.Label(sim_bar, text="Tốc độ:").pack(side="right", padx=(0, 4))
 
-    view.write_log(f"Khởi động máy {args.node} · mô phỏng trong một tiến trình.")
-    for node in MEMBERS:
-        view.update_connection(node, "Hoạt động mô phỏng")
+    view.write_log(f"Khởi động máy {args.node} · mô phỏng trong một tiến trình (có bảng Giả lập sự cố TH4–TH14).")
+    refresh_demo_view()
 
     def tick():
         sender, target, token = demo.step()
-        view.update_token(sender, target, token, demo.state)
+        refresh_demo_view()
+        if sender and target:
+            view.write_log(
+                f"TOKEN #{token['seq']} (epoch {token.get('epoch', 1)}) đến {target} từ {sender}",
+                node=target,
+                event_type="TOKEN",
+            )
         root.after(step_delay_ms[0], tick)
 
     tick()
