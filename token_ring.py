@@ -325,6 +325,11 @@ class RingNode(FaultHost):
             raise ValueError("drop_next chỉ nhận TOKEN hoặc TOKEN_ACK")
         self.inbox.put(("cmd", lambda: self.drop_next_types.add(msg_type)))
 
+    def set_pass_delay(self, seconds):
+        """Thay đổi thời gian giữ token (giây) khi demo (giới hạn 0.1s..2.0s)."""
+        delay = max(0.1, min(float(seconds), 2.0))
+        self.inbox.put(("cmd", lambda: setattr(self, "pass_delay", delay)))
+
     # ----- FaultHost (FaultManager gọi, luôn trên luồng worker) ----------
 
     def next_lamport(self):
@@ -830,6 +835,7 @@ class RingNode(FaultHost):
                 for r in self.requests.values()],
             "frozen": self._is_frozen(),
             "isolated": sorted(self.isolated),
+            "pass_delay": self.pass_delay,
             "metrics": self.metrics.summary(),
         })
         with self._snap_lock:

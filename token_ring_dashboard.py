@@ -23,6 +23,19 @@ CARD = "#ffffff"
 INK = "#14233c"
 MUTED = "#526480"
 LOG_LIMIT = 2000
+SPEED_PRESETS = (
+    ("Chậm (1.2s)", 1.2),
+    ("Vừa (0.5s)", 0.5),
+    ("Nhanh (0.25s)", 0.25),
+)
+
+
+def compute_active_ring_links(members, alive_members):
+    """Trả về danh sách cung (src, dst) nối giữa các node còn sống theo chiều vòng."""
+    alive = [node for node in members if node in alive_members]
+    if len(alive) < 2:
+        return []
+    return [(alive[i], alive[(i + 1) % len(alive)]) for i in range(len(alive))]
 LOG_FILTER_TOKENS = {
     "ELECTION": ("ELECTION", "COORDINATOR"),
     "JOIN": ("JOIN", "STATE_SYNC"),
@@ -102,7 +115,17 @@ class RingView(ttk.Frame):
         style.theme_use("clam")
         self._dark = False
         self._last_target = None
-        self._token_caption = "Màu xanh đậm: máy vừa xử lý token"
+        self._monitor_id = None
+        self._alive_members = set(members)
+        self._isolated_members = set()
+        self._epoch = None
+        self._seq = None
+        self._quorum_needed = len(members) // 2 + 1
+        self._anim_after_id = None
+        self._anim_from = None
+        self._anim_to = None
+        self._anim_progress = 1.0
+        self._token_caption = "Thẻ vàng: Token đang di chuyển · Xanh đậm: máy đang giữ Token"
         self.members = members
         self.local_id = local_id
         self.observer = observer
@@ -237,11 +260,33 @@ class RingView(ttk.Frame):
         overview = tk.Frame(monitor, bg=CARD, padx=16, pady=12)
         overview.pack(fill="x", pady=(0, 10))
         self._label(overview, "Vòng token", size=14, bold=True).pack(anchor="w")
+        badge_bar = tk.Frame(overview, bg=CARD)
+        badge_bar.pack(fill="x", pady=(6, 4))
+        self._badge_monitor = tk.Label(
+            badge_bar, text="★ Monitor: —", bg="#ede9fe", fg="#5b21b6",
+            font=("Segoe UI", 9, "bold"), padx=8, pady=3,
+        )
+        self._badge_monitor.pack(side="left", padx=(0, 6))
+        self._badge_epoch = tk.Label(
+            badge_bar, text="Epoch: — · Seq: —", bg="#dbeafe", fg="#1e40af",
+            font=("Segoe UI", 9, "bold"), padx=8, pady=3,
+        )
+        self._badge_epoch.pack(side="left", padx=(0, 6))
+        self._badge_quorum = tk.Label(
+            badge_bar, text=f"Sống: {len(self.members)}/{len(self.members)} (cần {self._quorum_needed})",
+            bg="#dcfce7", fg="#166534", font=("Segoe UI", 9, "bold"), padx=8, pady=3,
+        )
+        self._badge_quorum.pack(side="left", padx=(0, 6))
+        self._badge_write = tk.Label(
+            badge_bar, text="Quyền ghi: ĐƯỢC PHÉP", bg="#dcfce7", fg="#166534",
+            font=("Segoe UI", 9, "bold"), padx=8, pady=3,
+        )
+        self._badge_write.pack(side="left")
         self.summary = tk.StringVar(value="Đang chờ trạng thái vòng")
         self._label(overview, variable=self.summary, color=MUTED).pack(anchor="w")
         self.metrics_text = tk.StringVar(value="Số liệu: chưa có mẫu đo")
         self._label(overview, variable=self.metrics_text, color=MUTED).pack(anchor="w", pady=(2, 0))
-        self.ring_canvas = tk.Canvas(overview, height=120, highlightthickness=0)
+        self.ring_canvas = tk.Canvas(overview, height=175, highlightthickness=0)
         self.ring_canvas.pack(fill="x", pady=(8, 0))
         self.ring_canvas.bind("<Configure>", lambda event: self._highlight_token())
         machines = tk.Frame(monitor, bg=CARD, padx=16, pady=12)
@@ -335,6 +380,13 @@ class RingView(ttk.Frame):
                       background=[("disabled", header), ("active", "#344b6e")],
                       foreground=[("disabled", muted), ("active", "white")])
         for widget, background, foreground in self._theme_widgets:
+            if widget in (
+                getattr(self, "_badge_monitor", None),
+                getattr(self, "_badge_epoch", None),
+                getattr(self, "_badge_quorum", None),
+                getattr(self, "_badge_write", None),
+            ):
+                continue
             widget.configure(bg=colors.get(background, background))
             if foreground is not None:
                 widget.configure(fg=colors.get(foreground, foreground))
@@ -343,10 +395,102 @@ class RingView(ttk.Frame):
         self.theme_button.configure(text="☀" if self._dark else "☾")
         self._highlight_token()
 
+    def _update_status_badges(self):
+        if not self.observer or not hasattr(self, "_badge_monitor"):
+            return
+        mon = self._monitor_id or "—"
+        self._badge_monitor.configure(text=f"★ Monitor: {mon}")
+        ep = "—" if self._epoch is None else str(self._epoch)
+        sq = "—" if self._seq is None else str(self._seq)
+        self._badge_epoch.configure(text=f"Epoch: {ep} · Seq: {sq}")
+        alive_count = len(self._alive_members)
+        total = len(self.members)
+        has_q = alive_count >= self._quorum_needed
+        self._badge_quorum.configure(
+            text=f"Sống: {alive_count}/{total} (cần {self._quorum_needed})",
+            bg="#dcfce7" if has_q else "#fee2e2",
+            fg="#166534" if has_q else "#991b1b",
+        )
+        self._badge_write.configure(
+            text="Quyền ghi: ĐƯỢC PHÉP" if self.can_write else "Quyền ghi: KHÓA (NO_QUORUM)",
+            bg="#dcfce7" if self.can_write else "#fee2e2",
+            fg="#166534" if self.can_write else "#991b1b",
+        )
+
+    def _animate_token_move(self, src, dst):
+        if self._anim_after_id is not None:
+            try:
+                self.after_cancel(self._anim_after_id)
+            except tk.TclError:
+                pass
+            self._anim_after_id = None
+        if not src or not dst or src == dst or self.ring_canvas is None:
+            self._anim_from = None
+            self._anim_to = dst
+            self._anim_progress = 1.0
+            self._highlight_token()
+            return
+        self._anim_from = src
+        self._anim_to = dst
+        self._anim_progress = 0.0
+        steps = 8
+
+        def step(frame):
+            self._anim_after_id = None
+            try:
+                if not self.winfo_exists():
+                    return
+                self._anim_progress = frame / steps
+                self._highlight_token()
+                if frame < steps:
+                    self._anim_after_id = self.after(30, step, frame + 1)
+            except tk.TclError:
+                pass
+
+        step(1)
+
+    @staticmethod
+    def _polyline_point(points, t):
+        """Trả về tọa độ (x, y) tại tỷ lệ t (0..1) dọc theo đường gấp khúc."""
+        t = max(0.0, min(1.0, t))
+        if len(points) == 1:
+            return points[0]
+        segs = []
+        total = 0.0
+        for i in range(len(points) - 1):
+            x1, y1 = points[i]
+            x2, y2 = points[i + 1]
+            length = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
+            segs.append((points[i], points[i + 1], length))
+            total += length
+        if total <= 0:
+            return points[-1]
+        target = t * total
+        acc = 0.0
+        for (x1, y1), (x2, y2), length in segs:
+            if acc + length >= target or length == 0:
+                ratio = 0.0 if length == 0 else (target - acc) / length
+                return (x1 + (x2 - x1) * ratio, y1 + (y2 - y1) * ratio)
+            acc += length
+        return points[-1]
+
+    def _link_points(self, src_idx, dst_idx, centers, half_width, node_y):
+        sx, dx = centers[src_idx], centers[dst_idx]
+        if dst_idx == src_idx + 1:
+            return [(sx + half_width + 4, node_y), (dx - half_width - 4, node_y)]
+        if dst_idx > src_idx + 1:
+            # Cung nhảy nối tắt phía trên qua các máy chết (TH6)
+            return [(sx, node_y - 22), (sx, node_y - 40), (dx, node_y - 40), (dx, node_y - 22)]
+        # Cung vòng quay về phía dưới (last alive -> first alive)
+        return [(sx, node_y + 22), (sx, node_y + 52), (dx, node_y + 52), (dx, node_y + 22)]
+
     def _highlight_token(self):
         if self.ring_canvas is None:
             return
         idle_bg, idle_fg = ("#293a50", "#e2e8f0") if self._dark else ("#e8eeeb", "#192b24")
+        dead_bg, dead_fg = ("#1f2937", "#64748b") if self._dark else ("#e5e7eb", "#9ca3af")
+        link_color = "#38bdf8" if self._dark else "#0284c7"
+        bypass_color = "#f59e0b"
         canvas = self.ring_canvas
         canvas.configure(bg="#1e293b" if self._dark else CARD)
         canvas.delete("all")
@@ -354,28 +498,92 @@ class RingView(ttk.Frame):
         if width <= 1:
             width = 600
         spacing = width / len(self.members)
-        half_width = min(40, spacing * 0.34)
+        half_width = min(46, spacing * 0.36)
         centers = [spacing * (index + 0.5) for index in range(len(self.members))]
+        index_by_node = {node: idx for idx, node in enumerate(self.members)}
+        node_y = 66
+
+        # 1. Vẽ các mũi tên nối giữa những máy còn sống (tự nối tắt nếu có máy chết)
+        active_links = compute_active_ring_links(self.members, self._alive_members)
+        for src, dst in active_links:
+            si, di = index_by_node[src], index_by_node[dst]
+            pts = self._link_points(si, di, centers, half_width, node_y)
+            is_bypass = (di > si + 1) or (di < si and len(self._alive_members) < len(self.members))
+            flat = [coord for pt in pts for coord in pt]
+            canvas.create_line(
+                *flat, arrow="last",
+                fill=bypass_color if is_bypass else link_color,
+                width=2.5 if is_bypass else 2.0,
+            )
+
+        # 2. Vẽ từng node với màu trạng thái, nhãn MONITOR / MẤT KẾT NỐI / CÔ LẬP
         for index, node in enumerate(self.members):
             x = centers[index]
-            active = node == self._last_target
-            canvas.create_rectangle(x - half_width, 10, x + half_width, 46, outline="",
-                                    fill="#175c48" if active else idle_bg)
-            canvas.create_text(x, 28, text=node, fill="white" if active else idle_fg,
-                               font=("Segoe UI", 11, "bold"))
-            if index < len(self.members) - 1:
-                canvas.create_line(x + half_width + 3, 28,
-                                   centers[index + 1] - half_width - 3, 28,
-                                   arrow="last", fill=idle_fg, width=1.5)
-        canvas.create_line(centers[-1], 50, centers[-1], 78, centers[0], 78,
-                           centers[0], 50, arrow="last", fill=idle_fg, width=1.5)
+            is_alive = node in self._alive_members
+            is_isolated = node in self._isolated_members
+            is_holder = (node == self._last_target) and is_alive
+            is_monitor = (node == self._monitor_id)
+
+            if is_monitor:
+                canvas.create_rectangle(x - 36, 4, x + 36, 20, outline="", fill="#7c3aed")
+                canvas.create_text(x, 12, text="★ MONITOR", fill="white",
+                                   font=("Segoe UI", 7, "bold"))
+
+            if not is_alive:
+                fill, fg, outline, dash = dead_bg, dead_fg, "#9ca3af", (4, 3)
+            elif is_holder:
+                fill, fg, outline, dash = "#15803d", "white", "#f59e0b", ()
+            else:
+                fill, fg, outline, dash = idle_bg, idle_fg, ("#ea580c" if is_isolated else ""), ((4, 2) if is_isolated else ())
+
+            canvas.create_rectangle(
+                x - half_width, node_y - 20, x + half_width, node_y + 20,
+                fill=fill, outline=outline, width=2.5 if (is_holder or is_isolated) else 1,
+                dash=dash,
+            )
+            canvas.create_text(x, node_y, text=node, fill=fg, font=("Segoe UI", 11, "bold"))
+
+            if not is_alive:
+                canvas.create_text(x, node_y + 30, text="MẤT KẾT NỐI", fill="#ef4444",
+                                   font=("Segoe UI", 7, "bold"))
+            elif is_isolated:
+                canvas.create_text(x, node_y + 30, text="CÔ LẬP", fill="#ea580c",
+                                   font=("Segoe UI", 7, "bold"))
+
+        # 3. Vẽ thẻ Token màu vàng di chuyển mượt dọc theo cung
+        token_label = f"TOKEN #{self._seq}" if self._seq is not None else "TOKEN"
+        token_pos = None
+        if (
+            self._anim_from in index_by_node
+            and self._anim_to in index_by_node
+            and self._anim_progress < 1.0
+        ):
+            pts = self._link_points(
+                index_by_node[self._anim_from],
+                index_by_node[self._anim_to],
+                centers, half_width, node_y,
+            )
+            token_pos = self._polyline_point(pts, self._anim_progress)
+        elif self._last_target in index_by_node and self._last_target in self._alive_members:
+            token_pos = (centers[index_by_node[self._last_target]], node_y - 26)
+
+        if token_pos is not None:
+            tx, ty = token_pos
+            pill_w = 38 if self._seq is not None else 28
+            canvas.create_rectangle(
+                tx - pill_w, ty - 10, tx + pill_w, ty + 10,
+                fill="#f59e0b", outline="#92400e", width=1.5,
+            )
+            canvas.create_text(tx, ty, text=token_label, fill="#111827",
+                               font=("Segoe UI", 8, "bold"))
+
         caption = canvas.create_text(
-            width / 2, 94, text=self._token_caption,
+            width / 2, node_y + 66, text=self._token_caption,
             anchor="n", justify="center", width=max(width - 24, 1),
             fill=idle_fg, font=("Segoe UI", 9),
         )
         caption_bounds = canvas.bbox(caption)
-        height = max(120, caption_bounds[3] + 12)
+        height = max(165, caption_bounds[3] + 10)
         canvas.configure(height=height, scrollregion=(0, 0, width, height))
 
     @staticmethod
@@ -392,8 +600,16 @@ class RingView(ttk.Frame):
 
     def update_token(self, sender, target, token, state):
         """Gọi trên luồng Tk sau khi nút đích xử lý gói token."""
+        prev = self._last_target or sender
         self._last_target = target
-        self._highlight_token()
+        self._monitor_id = self.members[-1]
+        self._alive_members = set(self.members)
+        self._isolated_members = set()
+        self._epoch = 1
+        self._seq = token.get("seq")
+        self._token_caption = f"Mô phỏng: TOKEN #{self._seq} chạy {sender} → {target}"
+        self._update_status_badges()
+        self._animate_token_move(prev, target)
         self.update_inventory(state)
         if self.observer:
             self.summary.set(f"Mô phỏng · Lượt {token['seq']} · Máy vừa xử lý {target}")
@@ -414,20 +630,53 @@ class RingView(ttk.Frame):
         snapshot = snapshot or {}
         self.update_inventory(snapshot.get("state", {}))
         holder = snapshot.get("holder")
-        caption = f"Vị trí token gần nhất mà {self.local_id} biết: {holder or 'chưa rõ'}"
-        if holder != self._last_target or caption != self._token_caption:
-            self._token_caption = caption
-            self._last_target = holder
-            self._highlight_token()
         alive = set(snapshot.get("members_alive", []))
+        isolated = set(snapshot.get("isolated", []))
+        monitor = snapshot.get("monitor")
+        epoch = snapshot.get("epoch")
+        token_info = snapshot.get("token") or {}
+        seq = token_info.get("seq", snapshot.get("max_seq_seen"))
+        if seq is not None and seq < 0:
+            seq = None
+        caption = f"Vị trí token gần nhất mà {self.local_id} biết: {holder or 'chưa rõ'}"
+        prev_holder = self._last_target
+        visual_changed = (
+            holder != self._last_target
+            or caption != self._token_caption
+            or alive != self._alive_members
+            or isolated != self._isolated_members
+            or monitor != self._monitor_id
+            or epoch != self._epoch
+            or seq != self._seq
+        )
+        self._alive_members = alive
+        self._isolated_members = isolated
+        self._monitor_id = monitor
+        self._epoch = epoch
+        self._seq = seq
+        self._token_caption = caption
+        self._last_target = holder
         for node in self.members:
-            self.update_connection(node, "Đang hoạt động" if node in alive else "Không thấy")
+            if node in isolated:
+                status_text = "Bị cô lập"
+            elif node in alive:
+                role_tag = " · ★ Monitor" if node == monitor else ""
+                status_text = f"Đang hoạt động{role_tag}"
+            else:
+                status_text = "Không thấy"
+            self.update_connection(node, status_text)
         self.can_write = snapshot.get("can_write", False)
+        self._update_status_badges()
+        if visual_changed:
+            if prev_holder and holder and prev_holder != holder:
+                self._animate_token_move(prev_holder, holder)
+            else:
+                self._highlight_token()
         if self.observer:
             access = "Cho phép mượn/trả" if self.can_write else "Chỉ xem"
             self.summary.set(
-                f"{snapshot.get('status', '—')} · Monitor {snapshot.get('monitor') or '—'}"
-                f" · Epoch {snapshot.get('epoch', '—')} · {access}"
+                f"{snapshot.get('status', '—')} · Monitor {monitor or '—'}"
+                f" · Epoch {epoch if epoch is not None else '—'} · {access}"
             )
             self._update_metrics_summary(snapshot.get("metrics"))
         self._update_request_buttons()
@@ -605,8 +854,26 @@ def run_network(root, node_id, config, observer):
         local_id=node_id, observer=observer, address=addresses[node_id], addresses=addresses,
     )
     view.pack(fill="both", expand=True)
-    ttk.Button(view, text="Giả lập sự cố",
-               command=lambda: open_chaos_panel(view, node)).pack(anchor="w", pady=(8, 0))
+    action_bar = ttk.Frame(view)
+    action_bar.pack(fill="x", pady=(8, 0))
+    ttk.Button(action_bar, text="Giả lập sự cố",
+               command=lambda: open_chaos_panel(view, node)).pack(side="left")
+
+    speed_labels = [label for label, _ in SPEED_PRESETS]
+    speed_map = dict(SPEED_PRESETS)
+    speed_var = tk.StringVar(value=speed_labels[1])
+
+    def on_speed_change(_event=None):
+        delay = speed_map.get(speed_var.get(), 0.5)
+        if callable(getattr(node, "set_pass_delay", None)):
+            node.set_pass_delay(delay)
+            view.write_log(f"Đã đổi tốc độ giữ token trên {node_id}: {delay:.2f}s", node=node_id)
+
+    speed_box = ttk.Combobox(action_bar, values=speed_labels, textvariable=speed_var,
+                             state="readonly", width=13)
+    speed_box.pack(side="right")
+    speed_box.bind("<<ComboboxSelected>>", on_speed_change)
+    ttk.Label(action_bar, text="Tốc độ Token:").pack(side="right", padx=(0, 6))
 
     after_id = [None]
     closed = [False]
@@ -744,6 +1011,22 @@ def main():
         command=run_th3_race,
     ).pack(side="right")
 
+    speed_labels = [label for label, _ in SPEED_PRESETS]
+    speed_map = dict(SPEED_PRESETS)
+    sim_speed_var = tk.StringVar(value=speed_labels[1])
+    step_delay_ms = [500]
+
+    def on_sim_speed_change(_event=None):
+        delay = speed_map.get(sim_speed_var.get(), 0.5)
+        step_delay_ms[0] = int(delay * 1000)
+        view.write_log(f"Đã đổi tốc độ Token mô phỏng: {delay:.2f}s/bước")
+
+    sim_speed_box = ttk.Combobox(sim_bar, values=speed_labels, textvariable=sim_speed_var,
+                                 state="readonly", width=13)
+    sim_speed_box.pack(side="right", padx=(0, 8))
+    sim_speed_box.bind("<<ComboboxSelected>>", on_sim_speed_change)
+    ttk.Label(sim_bar, text="Tốc độ:").pack(side="right", padx=(0, 4))
+
     view.write_log(f"Khởi động máy {args.node} · mô phỏng trong một tiến trình.")
     for node in MEMBERS:
         view.update_connection(node, "Hoạt động mô phỏng")
@@ -751,7 +1034,7 @@ def main():
     def tick():
         sender, target, token = demo.step()
         view.update_token(sender, target, token, demo.state)
-        root.after(650, tick)
+        root.after(step_delay_ms[0], tick)
 
     tick()
     root.mainloop()

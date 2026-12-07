@@ -8,6 +8,7 @@ from token_ring_dashboard import (
     MEMBERS,
     DemoRing,
     RingView,
+    compute_active_ring_links,
     matches_log_filter,
 )
 
@@ -87,6 +88,65 @@ class RingViewSnapshotTests(unittest.TestCase):
             self.assertFalse(view.can_write)
             for node in MEMBERS:
                 self.assertEqual(view.connection_states[node], "Không thấy")
+        finally:
+            root.destroy()
+
+    def test_active_ring_links_bypass_dead_nodes(self):
+        self.assertEqual(
+            compute_active_ring_links(MEMBERS, {"M1", "M2", "M3", "M4"}),
+            [("M1", "M2"), ("M2", "M3"), ("M3", "M4"), ("M4", "M1")],
+        )
+        # TH6: M2 chết -> nối tắt M1 -> M3
+        self.assertEqual(
+            compute_active_ring_links(MEMBERS, {"M1", "M3", "M4"}),
+            [("M1", "M3"), ("M3", "M4"), ("M4", "M1")],
+        )
+        # TH9: M2, M3 chết -> còn M1 <-> M4
+        self.assertEqual(
+            compute_active_ring_links(MEMBERS, {"M1", "M4"}),
+            [("M1", "M4"), ("M4", "M1")],
+        )
+        self.assertEqual(compute_active_ring_links(MEMBERS, {"M1"}), [])
+
+    def test_update_snapshot_renders_badges_and_animation_cleanly(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Không có màn hình Tk khả dụng: {exc}")
+        try:
+            root.withdraw()
+            demo = DemoRing()
+            view = RingView(root, MEMBERS, demo.submit, local_id="M1", observer=True)
+            view.update_snapshot({
+                "node_id": "M1",
+                "status": "ACTIVE",
+                "monitor": "M4",
+                "epoch": 2,
+                "holder": "M1",
+                "members_alive": ["M1", "M3", "M4"],
+                "isolated": [],
+                "can_write": True,
+                "max_seq_seen": 7,
+                "state": {d: {"status": "AVAILABLE", "borrowed_by": None} for d in DEVICES},
+            })
+            self.assertIn("M4", view._badge_monitor.cget("text"))
+            self.assertIn("Epoch: 2", view._badge_epoch.cget("text"))
+            self.assertIn("3/4", view._badge_quorum.cget("text"))
+            self.assertIn("ĐƯỢC PHÉP", view._badge_write.cget("text"))
+            # Chuyển holder sang M3 để kích hoạt animation nối tắt qua M2
+            view.update_snapshot({
+                "node_id": "M1",
+                "status": "ACTIVE",
+                "monitor": "M4",
+                "epoch": 2,
+                "holder": "M3",
+                "members_alive": ["M1", "M3", "M4"],
+                "isolated": [],
+                "can_write": True,
+                "max_seq_seen": 8,
+                "state": {d: {"status": "AVAILABLE", "borrowed_by": None} for d in DEVICES},
+            })
+            self.assertEqual(view._last_target, "M3")
         finally:
             root.destroy()
 
