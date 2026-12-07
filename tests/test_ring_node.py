@@ -3,15 +3,19 @@
 Timeout rút ngắn 5 lần so với config.json để test chạy nhanh; tỉ lệ giữa các
 timeout giữ nguyên (freeze > NODE_DEAD, TOKEN_TIMEOUT > thời gian một vòng...).
 """
+import json
 import os
 import shutil
 import socket
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
-from storage import Storage, state_hash
+from metrics import Metrics
+from storage import InvalidStorageInput, Storage, state_hash
 from token_ring import RingNode
 
 FAST = {
@@ -47,11 +51,14 @@ class Cluster:
         self.events = []
         self.lock = threading.Lock()
         self.nodes = {}
+        self.observer = None
 
     def on_event(self, node_id):
         def handler(kind, data):
             with self.lock:
                 self.events.append((node_id, kind, data))
+                if self.observer is not None:
+                    self.observer(kind, data)
         return handler
 
     def db(self, nid):
@@ -88,14 +95,14 @@ class Cluster:
             time.sleep(0.05)
         raise AssertionError(f"{msg}: {self.snaps()}")
 
-    def wait_ready(self, ids=None, writable=True):
+    def wait_ready(self, ids=None, writable=True, *, timeout=WAIT):
         ids = ids or list(self.nodes)
 
         def ok(s):
             return all(s[i]["status"] == "ACTIVE" and (s[i]["can_write"] or not writable)
                        and s[i]["monitor"] is not None for i in ids) \
                 and len({s[i]["monitor"] for i in ids}) == 1
-        self.wait(ok, msg="vòng chưa sẵn sàng")
+        self.wait(ok, timeout=timeout, msg="vòng chưa sẵn sàng")
 
     def wait_converged(self, ids=None):
         ids = ids or list(self.nodes)
@@ -221,6 +228,205 @@ class RingNodeTests(unittest.TestCase):
         self.c.wait_ready(["M1", "M3", "M4"])
         self.assertEqual(self.c.submit("M4", "DEV-01", "BORROW")["result"], "SUCCESS")
 
+    def test_th7_resubmit_after_restart_without_ack_does_not_write_again(self):
+        self.start_ring()
+        request_id = "req-th7-replay"
+        receiver = self.c.nodes["M3"]
+        durable_on_receiver = threading.Event()
+        release_receiver = threading.Event()
+        send_ack = receiver._send_ack
+
+        def lose_ack(token):
+            if token["from"] == "M2" and any(
+                request["request_id"] == request_id for request in token["recent_requests"]
+            ):
+                durable_on_receiver.set()
+                release_receiver.wait(WAIT)
+                return
+            send_ack(token)
+
+        with patch.object(receiver, "_send_ack", side_effect=lose_ack):
+            pending = self.c.nodes["M2"].submit("DEV-01", "BORROW", request_id)
+            try:
+                self.assertTrue(durable_on_receiver.wait(WAIT), "M3 chưa lưu token chứa yêu cầu")
+                with Storage(self.c.db("M3"), "test-cluster") as storage:
+                    saved = storage.load()
+                self.assertEqual(saved["state_version"], 1)
+                self.assertEqual([r["request_id"] for r in saved["request_results"]], [request_id])
+                self.assertFalse(pending.done())
+                self.c.stop("M2")
+                self.assertTrue(pending.cancelled())
+            finally:
+                release_receiver.set()
+
+        self.c.wait(lambda s: all(x["state_version"] == 1 for x in s.values()))
+        self.c.start("M2")
+        self.c.wait_ready()
+        self.assertEqual(self.c.submit("M2", "DEV-01", "BORROW", request_id),
+                         {"request_id": request_id, "result": "SUCCESS"})
+        self.c.wait_converged()
+        for nid in self.c.nodes:
+            with Storage(self.c.db(nid), "test-cluster") as storage:
+                saved = storage.load()
+            self.assertEqual(saved["state_version"], 1)
+            self.assertEqual([r["request_id"] for r in saved["request_results"]], [request_id])
+
+    def test_th7_resubmit_reapplies_a_write_that_never_reached_a_peer(self):
+        self.start_ring()
+        origin = self.c.nodes["M2"]
+        request_id = "req-th7-local-only"
+        attempted_send = threading.Event()
+        send = origin.send
+
+        def lose_written_token(message):
+            if message["type"] == "TOKEN" and any(
+                request["request_id"] == request_id for request in message["recent_requests"]
+            ):
+                attempted_send.set()
+                return
+            send(message)
+
+        with patch.object(origin, "send", side_effect=lose_written_token):
+            pending = origin.submit("DEV-01", "BORROW", request_id)
+            self.assertTrue(attempted_send.wait(WAIT))
+            self.c.stop("M2")
+            self.assertTrue(pending.cancelled())
+        with Storage(self.c.db("M2"), "test-cluster") as storage:
+            saved = storage.load()
+        self.assertEqual(saved["state_version"], 1)
+        self.assertEqual([r["request_id"] for r in saved["request_results"]], [request_id])
+
+        self.c.wait(lambda s: all(x["epoch"] >= 2 and x["max_seq_seen"] >= 0 for x in s.values()))
+        self.c.wait_ready()
+        self.assertEqual({x["state_version"] for x in self.c.snaps().values()}, {0})
+        self.c.start("M2")
+        self.c.wait_ready()
+        self.c.wait_converged()
+        with Storage(self.c.db("M2"), "test-cluster") as storage:
+            saved = storage.load()
+        self.assertEqual((saved["state_version"], saved["request_results"]), (0, []))
+
+        self.assertEqual(self.c.submit("M2", "DEV-01", "BORROW", request_id)["result"], "SUCCESS")
+        self.c.wait_converged()
+        self.assertEqual({x["state_version"] for x in self.c.snaps().values()}, {1})
+        with Storage(self.c.db("M2"), "test-cluster") as storage:
+            saved = storage.load()
+        self.assertEqual(saved["state"]["DEV-01"]["loan_id"], request_id)
+        self.assertEqual([r["request_id"] for r in saved["request_results"]], [request_id])
+
+    def test_local_state_validation_failure_stops_node_cleanly(self):
+        self.start_ring()
+        origin = self.c.nodes["M2"]
+        request_id = "req-local-state-error"
+        save_state = origin.storage.save_state
+
+        def reject_local_write(state, version, epoch, monitor, seq, *, recent_requests=None):
+            if any(row["request_id"] == request_id for row in recent_requests or ()):
+                raise InvalidStorageInput("test: snapshot cục bộ bị từ chối")
+            return save_state(state, version, epoch, monitor, seq, recent_requests=recent_requests)
+
+        with patch.object(origin.storage, "save_state", side_effect=reject_local_write):
+            pending = origin.submit("DEV-01", "BORROW", request_id)
+            self.c.wait(lambda s: s["M2"]["status"] == "CRASHED", msg="M2 chưa báo lỗi state")
+            origin.worker.join(WAIT)
+
+        self.assertFalse(origin.worker.is_alive())
+        self.assertFalse(origin.running)
+        self.assertTrue(pending.cancelled())
+        snap = origin.snapshot()
+        self.assertFalse(snap["can_write"])
+        self.assertFalse(snap["has_token"])
+        with self.c.lock:
+            self.assertTrue(any(
+                node_id == "M2" and kind == "ROLE_CHANGED" and event.get("reason") == "local_state_error"
+                for node_id, kind, event in self.c.events
+            ))
+        with Storage(self.c.db("M2"), "test-cluster") as storage:
+            saved = storage.load()
+        self.assertEqual((saved["state_version"], saved["request_results"]), (0, []))
+        self.assertEqual(saved["state"]["DEV-01"]["status"], "AVAILABLE")
+
+    def test_storage_failure_cancels_submission_waiting_in_inbox(self):
+        self.start_ring()
+        origin = self.c.nodes["M2"]
+        writing = threading.Event()
+        release_write = threading.Event()
+        save_state = origin.storage.save_state
+
+        def fail_local_write(*args, recent_requests=None):
+            if any(row["request_id"] == "req-write-fails" for row in recent_requests or ()):
+                writing.set()
+                release_write.wait(WAIT)
+                raise sqlite3.OperationalError("test: local storage unavailable")
+            return save_state(*args, recent_requests=recent_requests)
+
+        with patch.object(origin.storage, "save_state", side_effect=fail_local_write):
+            pending = origin.submit("DEV-01", "BORROW", "req-write-fails")
+            try:
+                self.assertTrue(writing.wait(WAIT), "M2 chưa bắt đầu ghi yêu cầu đầu tiên")
+                waiting = origin.submit("DEV-02", "BORROW", "req-waiting-in-inbox")
+                self.assertFalse(waiting.done())
+            finally:
+                release_write.set()
+            origin.worker.join(WAIT)
+
+        self.assertFalse(origin.worker.is_alive())
+        self.assertEqual(origin.snapshot()["status"], "CRASHED")
+        self.assertTrue(pending.cancelled())
+        self.assertTrue(waiting.cancelled())
+
+    def test_storage_failure_rejects_submit_in_crash_callback_and_after_stop(self):
+        self.start_ring()
+        origin = self.c.nodes["M2"]
+        callback_futures = []
+
+        def submit_during_crash(kind, event):
+            if kind == "ROLE_CHANGED" and event["node_id"] == "M2" and event["status"] == "CRASHED":
+                callback_futures.append(origin.submit("DEV-01", "BORROW", "req-during-crash"))
+
+        self.c.observer = submit_during_crash
+        with patch.object(origin.storage, "save_state", side_effect=sqlite3.OperationalError("test: storage unavailable")):
+            self.c.wait(lambda s: s["M2"]["status"] == "CRASHED", msg="M2 chưa báo lỗi SQLite")
+            origin.worker.join(WAIT)
+
+        self.assertFalse(origin.worker.is_alive())
+        self.assertEqual(len(callback_futures), 1)
+        after_stop = origin.submit("DEV-01", "BORROW", "req-after-stop")
+        for request_id, future in (("req-during-crash", callback_futures[0]), ("req-after-stop", after_stop)):
+            with self.subTest(request_id=request_id):
+                self.assertTrue(future.done())
+                self.assertEqual(future.result(), {"request_id": request_id, "result": "NO_QUORUM"})
+
+    def test_token_write_failure_stops_receiver_without_acknowledging(self):
+        self.start_ring()
+        receiver = self.c.nodes["M3"]
+        request_id = "req-token-write-error"
+        save_state = receiver.storage.save_state
+
+        def reject_received_token(state, version, epoch, monitor, seq, *, recent_requests=None):
+            if any(row["request_id"] == request_id for row in recent_requests or ()):
+                raise ValueError("test: không lưu được snapshot từ token")
+            return save_state(state, version, epoch, monitor, seq, recent_requests=recent_requests)
+
+        with (patch.object(receiver.storage, "save_state", side_effect=reject_received_token),
+              patch.object(receiver, "_send_ack", wraps=receiver._send_ack) as send_ack):
+            self.c.nodes["M2"].submit("DEV-01", "BORROW", request_id)
+            self.c.wait(lambda s: s["M3"]["status"] == "CRASHED", msg="M3 chưa báo lỗi ghi token")
+            receiver.worker.join(WAIT)
+
+        self.assertFalse(receiver.worker.is_alive())
+        self.assertFalse(receiver.snapshot()["can_write"])
+        for ack in send_ack.call_args_list:
+            self.assertNotIn(request_id, [row["request_id"] for row in ack.args[0]["recent_requests"]])
+        with self.c.lock:
+            self.assertTrue(any(
+                node_id == "M3" and kind == "ROLE_CHANGED" and event.get("reason") == "storage_error"
+                for node_id, kind, event in self.c.events
+            ))
+        with Storage(self.c.db("M3"), "test-cluster") as storage:
+            saved = storage.load()
+        self.assertEqual((saved["state_version"], saved["request_results"]), (0, []))
+
     def test_th14_lost_ack_resends_same_seq(self):
         self.start_ring()
         self.c.nodes["M3"].drop_next("TOKEN_ACK")
@@ -241,11 +447,16 @@ class RingNodeTests(unittest.TestCase):
         self.start_ring()
         self.c.stop("M3")
         self.c.stop("M4")
-        self.c.wait(lambda s: not s["M1"]["can_write"] and not s["M2"]["can_write"])
+        survivors = {"M1", "M2"}
+        self.c.wait(lambda s: all(
+            set(s[n]["members_alive"]) == survivors and not s[n]["can_write"] for n in survivors
+        ), msg="hai node còn lại chưa cùng xác nhận mất quorum")
         self.assertEqual(self.c.submit("M1", "DEV-01", "BORROW")["result"], "NO_QUORUM")
         self.c.start("M3")   # mở lại 1 máy thì ghi trở lại
-        self.c.wait_ready()
+        self.c.wait_ready(timeout=2 * WAIT)
         self.assertEqual(self.c.submit("M1", "DEV-01", "BORROW")["result"], "SUCCESS")
+        self.c.wait(lambda s: all(x["state_version"] == 1 for x in s.values()),
+                    msg="bản sao chưa nhận lần mượn sau khi khôi phục quorum")
 
     def test_th10_restarted_node_rejoins_with_latest_state(self):
         self.start_ring()
@@ -257,6 +468,65 @@ class RingNodeTests(unittest.TestCase):
         self.c.wait_converged()
         self.assertEqual(self.c.snaps()["M2"]["state"]["DEV-01"]["borrowed_by"], "M1")
         self.c.wait(lambda s: s["M2"]["max_seq_seen"] >= 1, msg="M2 không nhận lại token")
+
+    def test_th10_state_sync_is_durable_before_restarted_node_becomes_active(self):
+        self.start_ring()
+        self.c.stop("M2")
+        self.c.wait(lambda s: all("M2" not in x["members_alive"] for x in s.values()))
+        result = self.c.submit("M1", "DEV-01", "BORROW")
+        self.assertEqual(result["result"], "SUCCESS")
+        self.c.wait_converged()
+        with Storage(self.c.db("M2"), "test-cluster") as storage:
+            self.assertEqual(storage.load()["state_version"], 0)
+
+        saved_on_active = []
+
+        def observer(kind, data):
+            if kind == "ROLE_CHANGED" and data["node_id"] == "M2" and data["status"] == "ACTIVE":
+                with Storage(self.c.db("M2"), "test-cluster") as storage:
+                    saved_on_active.append(storage.load())
+
+        self.c.observer = observer
+        self.c.start("M2")
+        self.c.wait_ready()
+        self.c.wait_converged()
+        self.assertTrue(saved_on_active)
+        synced = saved_on_active[0]
+        self.assertEqual(synced["last_seq"], -1)
+        self.assertEqual(synced["state_version"], 1)
+        self.assertEqual(synced["state"], self.c.snaps()["M1"]["state"])
+        self.assertEqual([r["request_id"] for r in synced["request_results"]], [result["request_id"]])
+
+    def test_observer_exports_metrics_from_four_real_nodes(self):
+        metrics = Metrics(member_count=4)
+        self.c.observer = metrics.on_event
+        self.start_ring()
+        self.c.wait(lambda _: bool(metrics.report()["token_round_seconds"]))
+        request = self.c.submit("M2", "DEV-01", "BORROW")
+        self.assertEqual(request["result"], "SUCCESS")
+        self.assertEqual(self.c.submit("M2", "DEV-01", "BORROW", request["request_id"]), request)
+        report = json.loads(json.dumps(metrics.report()))
+        self.assertEqual(report["hops"]["theoretical_n_over_2"], 2)
+        self.assertEqual(len(report["hops"]["samples"]), 1)
+        self.assertEqual(len(report["wait_seconds"]), 1)
+        self.assertGreaterEqual(report["wait_seconds"][0], 0)
+        self.assertGreater(report["token_round_seconds"][0], 0)
+        self.assertEqual(len(report["messages_per_cs"]), 1)
+        self.assertEqual(len(report["heartbeats_per_cs"]), 1)
+        with self.c.lock:
+            events = list(self.c.events)
+        after_submit = False
+        token_messages = heartbeat_messages = 0
+        for _, kind, data in events:
+            if kind == "REQUEST_QUEUED" and data["request_id"] == request["request_id"]:
+                after_submit = True
+            elif kind == "REQUEST_ENTER_CS" and data["request_id"] == request["request_id"]:
+                break
+            elif after_submit and kind == "MESSAGE_SENT":
+                token_messages += data["type"] in ("TOKEN", "TOKEN_ACK")
+                heartbeat_messages += data["type"] == "HEARTBEAT"
+        self.assertEqual(report["messages_per_cs"], [token_messages])
+        self.assertEqual(report["heartbeats_per_cs"], [heartbeat_messages])
 
     def test_th11_frozen_node_rejoins(self):
         self.start_ring()

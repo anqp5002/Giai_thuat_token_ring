@@ -208,6 +208,43 @@ class StorageTests(unittest.TestCase):
                                      loan_id=loan_id)
         self.assertEqual(self.db.load()["request_results"], [])
 
+    def test_replica_write_rolls_back_if_request_window_cannot_be_saved(self):
+        self.db.save_state(initial_state(), 0, 1, "M4", 0)
+        self.db.connection.execute("""
+            CREATE TRIGGER fail_requests BEFORE INSERT ON request_results
+            BEGIN SELECT RAISE(ABORT, 'test write failure'); END
+        """)
+        state = initial_state()
+        state["DEV-01"] = {"status": "BORROWED", "borrowed_by": "M2", "loan_id": "req-001"}
+        requests = [{"request_id": "req-001", "node_id": "M2", "device_id": "DEV-01",
+                     "action": "BORROW", "result": "SUCCESS", "loan_id": "req-001"}]
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.save_state(state, 1, 1, "M4", 4, recent_requests=requests)
+        with Storage(self.path) as reopened:
+            saved = reopened.load()
+        self.assertEqual((saved["state"], saved["state_version"], saved["last_seq"]),
+                         (initial_state(), 0, 0))
+        self.assertEqual(saved["request_results"], [])
+
+    def test_sync_replaces_recent_window_in_order_without_losing_local_payload(self):
+        self.db.save_request("abandoned", "M2", "DEV-01", "BORROW", "SUCCESS", 2)
+        self.db.save_request("keep", "M2", "DEV-01", "RETURN", "NOT_BORROWER", 1,
+                             {"action": "RETURN", "device_id": "DEV-01"})
+        recent = [
+            {"request_id": f"remote-{i}", "node_id": "M3", "device_id": "DEV-99",
+             "action": "BORROW", "result": "NOT_FOUND", "loan_id": None}
+            for i in range(52)
+        ]
+        recent.append({"request_id": "keep", "node_id": "M2", "device_id": "DEV-01",
+                       "action": "RETURN", "result": "NOT_BORROWER", "loan_id": None})
+        self.db.save_state(initial_state(), 1, 2, "M4", -1, recent_requests=recent)
+        with Storage(self.path) as reopened:
+            rows = reopened.load()["request_results"]
+        self.assertEqual([r["request_id"] for r in rows], [r["request_id"] for r in recent[-50:]])
+        self.assertEqual(rows[-1]["state_version"], 1)
+        self.assertEqual(json.loads(rows[-1]["request_payload"]), {"action": "RETURN", "device_id": "DEV-01"})
+        self.assertIsNone(rows[0]["request_payload"])
+
     def test_skip_versions_does_not_invent_device_change_versions(self):
         self.db.save_state(initial_state(), 0, 0, None, -1)
         self.db.save_state(initial_state(), 3, 1, "M4", 0)

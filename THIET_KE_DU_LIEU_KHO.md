@@ -149,12 +149,12 @@ Ví dụ:
 | req-001 | M2 | DEV-01 | BORROW | SUCCESS | 1 | req-001 |
 | req-002 | M3 | DEV-01 | BORROW | ALREADY_BORROWED | NULL | NULL |
 
-Bảng ví dụ rút gọn không hiển thị `request_payload`. `load()` trả tối đa 50 kết quả gần nhất để bên gọi dựng danh sách `recent_requests` theo protocol.
+Bảng ví dụ rút gọn không hiển thị `request_payload`. Trong luồng `RingNode`, SQLite lưu đúng cửa sổ tối đa 50 kết quả gần nhất, theo thứ tự của token hoặc `STATE_SYNC`. `load()` đọc lại danh sách này khi node khởi động.
 
 ## 6. Cách lưu cục bộ và tính nhất quán của database
 
 - Mỗi node có một file SQLite riêng; không cho các máy cùng mở một file qua thư mục mạng như một database dùng chung.
-- Khi lưu một snapshot, `save_state()` ghi `devices`, `state_metadata` và `protocol_state` trong một transaction SQLite cục bộ. `save_request()` lưu kết quả bằng một lời gọi riêng.
+- Khi lưu một snapshot, `save_state()` ghi `devices`, `state_metadata` và `protocol_state` trong một transaction SQLite cục bộ. Nếu truyền `recent_requests`, cùng transaction đó cập nhật `request_results`.
 - Storage chặn ghi lùi `state_version` cho token cùng epoch khi `seq >= 0`. Token thường phải truyền `seq` thật. `seq=-1` đánh dấu việc đặt lại sequence khi lưu thông tin epoch hoặc áp dụng `STATE_SYNC` đã được `RingNode` xác thực. Với `seq=-1`, Storage bỏ qua kiểm tra ghi lùi version và vẫn kiểm tra `promised_epoch` không giảm. `RingNode` chịu trách nhiệm xác thực thông điệp trước khi lưu.
 - Dữ liệu đã xác nhận, dữ liệu chờ xác nhận và metadata phục hồi cần được phân biệt theo giao thức thực tế. Không ghi đè bản sao đã xác nhận chỉ dựa trên một số version lớn hơn.
 - Bản sao trên node khởi động lại có thể cũ. Cách kiểm tra và đồng bộ là phần phụ thuộc thiết kế hệ thống, không được xác định chỉ bằng schema database.
@@ -177,9 +177,47 @@ Chạy `python -B -m unittest discover -s . -v` từ thư mục gốc để ki�
 - `save_request()` từ chối ID rỗng và version sai kiểu hoặc âm, đồng thời cho phép `NULL` khi chưa có phiên bản.
 - Tính hash theo cùng quy tắc cho cùng nội dung và phát hiện nội dung khác nhau.
 
-## 8. Hợp đồng storage và giới hạn cần nhóm chốt
+## 8. Hợp đồng gọi Storage
 
 - `Storage(db_path="inventory.db", cluster_id="lab-demo-01")`: mỗi node dùng đường dẫn riêng; `load()` trả `state`, `state_version`, `promised_epoch`, `monitor`, `last_seq`, `request_results` (tối đa 50 bản gần nhất). `close()` đóng kết nối. Mỗi instance dùng trong luồng tạo nó. Để tạo `recent_requests` truyền trên mạng, chỉ lấy sáu trường `request_id`, `node_id`, `device_id`, `action`, `result`, `loan_id` từ các kết quả; không gửi `request_payload`.
-- `save_state(state, version, epoch, monitor, seq)` lưu state, hash và protocol state trong một transaction cục bộ. State có chính xác các trường `status`, `borrowed_by`, `loan_id`; `active_loan_id` được sao chép từ `loan_id`. Epoch đã hứa không được giảm.
+- `save_state(state, version, epoch, monitor, seq, *, recent_requests=None)` lưu state, hash và protocol state trong một transaction cục bộ. State có các trường `status`, `borrowed_by`, `loan_id`. `active_loan_id` lấy từ `loan_id`. Epoch đã hứa không được giảm. Truyền danh sách rỗng để xóa cửa sổ kết quả cũ. Bỏ qua tham số để giữ kết quả đang lưu, ví dụ khi chỉ ghi lời hứa epoch.
 - `save_request(request_id, node_id, device_id, action, result, state_version, request_payload=None, *, loan_id=None)` lưu kết quả. `request_payload` có thể `NULL`. Với `RETURN` thành công, bên gọi lấy `state[device_id]["loan_id"]` trước khi xóa lượt mượn khỏi state và truyền qua `loan_id=`. Storage báo `ValueError` nếu thiếu mã. Ví dụ, yêu cầu trả `req-002` kết thúc lượt mượn `req-001` thì gọi `save_request("req-002", "M2", "DEV-01", "RETURN", "SUCCESS", 2, loan_id="req-001")`. Chữ ký này bổ sung tham số còn thiếu trong mục 12 của protocol.
-- **Điểm cần phối hợp:** protocol chưa định nghĩa thao tác lưu state và toàn bộ `recent_requests` cùng một transaction. Hai lời gọi lưu tách biệt có thể bị gián đoạn giữa chừng; chưa tuyên bố phục hồi an toàn cho trường hợp đó. Đồng thời cần thống nhất cách chọn và chuyển 50 kết quả trong token và cách đồng bộ kết quả bị quên.
+- Trong Sprint 2, `RingNode` đưa `loan_id` và các kết quả mới vào danh sách và lưu cùng snapshot qua `save_state()`. `save_request()` vẫn dùng được khi cần lưu một kết quả riêng. Khi gửi qua mạng, `RingNode` bỏ các trường riêng của SQLite khỏi `recent_requests`.
+
+## 9. Đầu ra Sprint 2
+
+| Đầu việc | Cách hoạt động và cách kiểm tra |
+|---|---|
+| Lưu bản sao khi token đi qua | Node nhận một token hợp lệ sẽ lưu state, version, thông tin giao thức và danh sách kết quả vào SQLite trước khi ACK. Test TH7 đọc SQLite trên node nhận ngay trước khi ACK để kiểm tra cả snapshot lẫn mã yêu cầu. |
+| Đồng bộ khi node gia nhập lại (TH10) | Node nạp file cũ khi mở lại. Khi nhận `STATE_SYNC` từ monitor, node thay snapshot và cửa sổ kết quả, rồi mới chuyển sang `ACTIVE`. Test giữ M2 ngoại tuyến trong lúc M1 mượn thiết bị, mở lại M2 và đối chiếu file SQLite của M2 với state của nhóm. |
+| Gửi lại cùng `request_id` (TH7) | Khi node hoạt động lại, gửi đúng ID, thiết bị và thao tác ban đầu. Nếu token đã có ID đó thì dùng lại kết quả và giữ nguyên version. Nếu thay đổi trước đó chỉ nằm trên node bị dừng và đã bị loại khi đồng bộ, yêu cầu sẽ chạy lại với cùng ID. Có test riêng cho cả hai tình huống. |
+| Xuất số liệu cho Observer | Dùng một `Metrics` chung cho bốn `RingNode` trong mô phỏng một máy. Collector nhận sự kiện từ `on_event` và `report()` trả dict để dashboard đọc hoặc chuyển sang JSON. |
+
+Nếu SQLite báo lỗi hoặc snapshot xung đột với dữ liệu đã lưu, node bỏ token, báo `CRASHED` với lý do `storage_error` và hủy các yêu cầu đang xử lý. Điều này áp dụng cả khi node tự ghi lẫn khi nhận token hoặc `STATE_SYNC`. Nếu lần ghi token thất bại, node giữ bản SQLite cũ và không gửi ACK. Khi một trường dữ liệu bị Storage từ chối lúc kiểm tra đầu vào, node bỏ thông điệp đến với lý do `bad_fields`, hoặc báo `local_state_error` nếu lỗi xuất phát từ lần ghi cục bộ khi xử lý hàng đợi.
+
+Cách nối collector từ dashboard hoặc một chương trình chạy bốn node trên cùng máy.
+
+```python
+from metrics import Metrics
+from token_ring import RingNode
+
+metrics = Metrics(member_count=len(config["nodes"]))
+# Mọi node trong cùng phiên demo nhận chung callback.
+node = RingNode("M2", config, on_event=metrics.on_event)
+# Sau khi vòng chạy và có yêu cầu mượn/trả
+report = metrics.report()
+```
+
+Nếu dashboard đã có callback riêng, gọi `metrics.on_event(kind, data)` bên trong callback đó và dùng `metrics.report()` để cập nhật Observer. Phần collector dùng các sự kiện cục bộ `REQUEST_QUEUED`, `REQUEST_ENTER_CS`, `REQUEST_DONE`, `REQUEST_CANCELLED`, `TOKEN` và `MESSAGE_SENT`. Các sự kiện đo bổ sung không đi vào gói TCP.
+
+- `hops` cho số chặng, trung bình, phân bố và giá trị tham chiếu N/2. Bỏ mẫu số chặng nếu đổi epoch trong khi chờ.
+- `wait_seconds` đo từ lúc node nhận yêu cầu vào hàng đợi tới khi bắt đầu xử lý trong vùng găng. Hai mốc lấy trên cùng node.
+- `token_round_seconds` đo khoảng giữa hai lượt nhận liên tiếp ở cùng monitor và epoch.
+- `messages_per_cs` đếm `TOKEN` và `TOKEN_ACK` từ sự kiện gửi giữa lúc xếp hàng và lúc vào vùng găng, kể cả gói gửi lại. `heartbeats_per_cs` đếm heartbeat riêng. Observer phải nhận sự kiện từ cả bốn node để đếm đủ.
+
+Chạy `python -B -m unittest discover -s . -v` để kiểm thử. Các ca tích hợp dùng bốn node thật qua TCP `127.0.0.1` và bốn file SQLite tạm. Cơ chế báo lại kết quả cũ chỉ bảo đảm trong cửa sổ 50 yêu cầu của protocol. Đo toàn mạng trên bốn laptop cần gom sự kiện về cùng Observer, thuộc bước tích hợp tiếp theo.
+
+### Điểm cần đối chiếu khi review PR
+
+- Pham An review các điểm tích hợp trong `token_ring.py`: lưu bản sao trước khi gửi ACK, tra `request_id` trên token khi gửi lại, xử lý lỗi lưu và phát sự kiện cho `Metrics`. Đối chiếu mục 12 của `docs/PROTOCOL.md` với chữ ký ở mục 8, gồm `recent_requests` của `save_state()` và `loan_id` của `save_request()`.
+- Ho Van Duc review riêng thay đổi trong `fault.py` để chặn `STATE_SYNC` trễ ghi đè bản sao của node đã `ACTIVE` trong cùng epoch. Đây là phần bàn giao cho nhánh chịu lỗi.
