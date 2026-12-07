@@ -636,6 +636,8 @@ Mô phỏng lỗi ở **tầng ứng dụng** (không cần chặn mạng thật
 | `snapshot() -> dict` | Ảnh chụp trạng thái hiện tại để UI vẽ |
 | Các chaos hook | Như mục 11 |
 
+Khi worker dừng, Future của các yêu cầu còn chờ trong node được hủy, kể cả yêu cầu mới vào hàng đợi. Gọi `submit()` khi worker đang dừng hoặc đã dừng trả ngay Future đã hoàn thành với `NO_QUORUM` và `request_id`.
+
 **`snapshot()` trả về:**
 
 ```json
@@ -686,8 +688,8 @@ Ví dụ `data` của một sự kiện `MESSAGE_DROPPED`:
 | Hàm | Ý nghĩa |
 |---|---|
 | `load()` | Đọc lại `state`, `state_version`, `promised_epoch`, `monitor`, `last_seq` và các `request_results` gần nhất khi khởi động. Chưa có dữ liệu thì trả dữ liệu khởi tạo (3 thiết bị `AVAILABLE`, version 0) |
-| `save_state(state, version, epoch, monitor, seq)` | Ghi `devices`, `state_metadata` (kể cả `state_hash` tự tính, xem dưới) và `protocol_state` trong **một transaction** SQLite cục bộ |
-| `save_request(request_id, node_id, device_id, action, result, state_version, request_payload=None)` | Ghi một dòng `request_results`. `request_payload` chỉ có cho yêu cầu của chính node này |
+| `save_state(state, version, epoch, monitor, seq, *, recent_requests=None)` | Ghi `devices`, `state_metadata` (kể cả `state_hash` tự tính) và `protocol_state` trong **một transaction** SQLite cục bộ. Nếu truyền `recent_requests`, cùng transaction thay cửa sổ tối đa 50 kết quả. Truyền `[]` để xóa cửa sổ, để `None` để giữ kết quả đang lưu |
+| `save_request(request_id, node_id, device_id, action, result, state_version, request_payload=None, *, loan_id=None)` | Ghi một dòng `request_results`. `request_payload` chỉ có cho yêu cầu của chính node này. Với `RETURN` thành công, truyền `loan_id` của lượt mượn vừa kết thúc |
 
 Ánh xạ với `THIET_KE_DU_LIEU_KHO.md`:
 
@@ -698,7 +700,7 @@ Ví dụ `data` của một sự kiện `MESSAGE_DROPPED`:
 | `state_version` | `state_metadata.state_version` |
 | sha256 của JSON `state` | `state_metadata.state_hash` |
 | `epoch` (là `promised_epoch`), `monitor`, `seq` | `protocol_state.current_epoch`, `protocol_state.monitor_id`, `protocol_state.last_seq` (1 dòng) |
-| `recent_requests` | `request_results` (`request_id`, `node_id`, `requested_device_id`, `action`, `result`, `state_version`) |
+| `recent_requests` | `request_results` (`request_id`, `node_id`, `requested_device_id`, `action`, `result`, `state_version`, `loan_id`) |
 
 - `promised_epoch` **phải được lưu trước khi** gửi `EPOCH_VOTE` (mục 7), để node khởi động lại không chấp nhận lại token cũ.
 - Lưu bản sao mỗi khi token đi qua (mục 5) là gọi `save_state`.

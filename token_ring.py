@@ -254,6 +254,7 @@ class RingNode(FaultHost):
         self.drop_next_types = set()
 
         self.inbox = queue.Queue()
+        self._submit_lock = threading.Lock()
         self.running = False
         self.worker = None
         self.server = None
@@ -273,9 +274,10 @@ class RingNode(FaultHost):
         self.server = _Server(self.node_id, bind_host, int(self.me["port"]), self._on_line)
         for nid, n in self.peers_cfg.items():
             self.senders[nid] = _PeerSender(self.node_id, nid, n["host"], int(n["port"]))
-        self.running = True
         self.worker = threading.Thread(target=self._run, name=f"{self.node_id}-worker", daemon=True)
-        self.worker.start()
+        with self._submit_lock:
+            self.running = True
+            self.worker.start()
         self._ready.wait(5)
         if self._start_error is not None:
             self.stop()
@@ -283,7 +285,7 @@ class RingNode(FaultHost):
 
     def stop(self):
         """Dừng sạch node (đóng cổng, dừng luồng, đóng SQLite)."""
-        self.running = False
+        self._close_submissions()
         if self.server is not None:
             self.server.close()
         for s in self.senders.values():
@@ -301,7 +303,12 @@ class RingNode(FaultHost):
             raise ValueError("request_id phải là chuỗi có nội dung")
         fut = concurrent.futures.Future()
         rid = request_id or new_request_id()
-        self.inbox.put(("submit", (rid, device_id, action, fut)))
+        with self._submit_lock:
+            if self.running:
+                self.inbox.put(("submit", (rid, device_id, action, fut)))
+                return fut
+        # The worker is unavailable. Resolve here without reentering on_event.
+        self._resolve(fut, rid, "NO_QUORUM", emit=False)
         return fut
 
     def snapshot(self):
@@ -427,21 +434,22 @@ class RingNode(FaultHost):
 
     def _run(self):
         try:
-            self.storage = Storage(self.db_path, self.config.get("cluster_id", "lab-demo-01"))
-            data = self.storage.load()
-            self.state = data["state"]
-            self.state_version = data["state_version"]
-            self.recent_requests = protocol_recent(data["request_results"])[-RECENT_REQUESTS_LIMIT:]
-            # monitor đã lưu có thể đã cũ; node khởi động ở SYNCING và học monitor qua STATE_SYNC
-            # hoặc bầu cử. Truyền None để điều kiện khởi động lạnh (mục 9) hoạt động.
-            self.fault.start(promised_epoch=data["promised_epoch"], monitor=None)
-            self._update_snapshot()
-        except Exception as exc:
-            self._start_error = exc
-            self._ready.set()
-            return
-        self._ready.set()
-        try:
+            try:
+                self.storage = Storage(self.db_path, self.config.get("cluster_id", "lab-demo-01"))
+                data = self.storage.load()
+                self.state = data["state"]
+                self.state_version = data["state_version"]
+                self.recent_requests = protocol_recent(data["request_results"])[-RECENT_REQUESTS_LIMIT:]
+                # monitor đã lưu có thể đã cũ; node khởi động ở SYNCING và học monitor qua STATE_SYNC
+                # hoặc bầu cử. Truyền None để điều kiện khởi động lạnh (mục 9) hoạt động.
+                self.fault.start(promised_epoch=data["promised_epoch"], monitor=None)
+                self._update_snapshot()
+            except Exception as exc:
+                self._start_error = exc
+                return
+            finally:
+                self._ready.set()
+
             while self.running:
                 try:
                     item = self.inbox.get(timeout=LOOP_INTERVAL)
@@ -453,6 +461,8 @@ class RingNode(FaultHost):
                         item = self.inbox.get_nowait()
                     except queue.Empty:
                         item = None
+                if not self.running:
+                    break
                 try:
                     self._on_timer(self.clock())
                 except ValueError as exc:
@@ -463,15 +473,34 @@ class RingNode(FaultHost):
         except (sqlite3.Error, _StorageWriteError) as exc:
             self._stop_on_worker_error("storage_error", exc)
         finally:
-            for req in list(self.requests.values()):
-                self.emit("REQUEST_CANCELLED", {"node_id": self.node_id, "request_id": req.request_id})
-                for fut in req.futures:
-                    if not fut.done():
-                        fut.cancel()
+            self._close_submissions()
+            self._cancel_pending_requests()
             if self.storage is not None:
                 self.storage.close()
 
+    def _close_submissions(self):
+        with self._submit_lock:
+            self.running = False
+
+    def _cancel_pending_requests(self):
+        for req in self.requests.values():
+            self.emit("REQUEST_CANCELLED", {"node_id": self.node_id, "request_id": req.request_id})
+            for fut in req.futures:
+                fut.cancel()
+        self.requests.clear()
+
+        # Jobs still in the inbox have not been registered in self.requests.
+        while True:
+            try:
+                kind, payload = self.inbox.get_nowait()
+            except queue.Empty:
+                return
+            if kind == "submit":
+                _, _, _, fut = payload
+                fut.cancel()
+
     def _stop_on_worker_error(self, reason, exc):
+        self._close_submissions()
         self.crashed = True
         self.discard_token()
         self._update_snapshot()
