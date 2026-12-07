@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import tempfile
 import threading
 import time
@@ -344,6 +345,57 @@ class RingNodeTests(unittest.TestCase):
             saved = storage.load()
         self.assertEqual((saved["state_version"], saved["request_results"]), (0, []))
         self.assertEqual(saved["state"]["DEV-01"]["status"], "AVAILABLE")
+
+    def test_storage_failure_cancels_submission_waiting_in_inbox(self):
+        self.start_ring()
+        origin = self.c.nodes["M2"]
+        writing = threading.Event()
+        release_write = threading.Event()
+        save_state = origin.storage.save_state
+
+        def fail_local_write(*args, recent_requests=None):
+            if any(row["request_id"] == "req-write-fails" for row in recent_requests or ()):
+                writing.set()
+                release_write.wait(WAIT)
+                raise sqlite3.OperationalError("test: local storage unavailable")
+            return save_state(*args, recent_requests=recent_requests)
+
+        with patch.object(origin.storage, "save_state", side_effect=fail_local_write):
+            pending = origin.submit("DEV-01", "BORROW", "req-write-fails")
+            try:
+                self.assertTrue(writing.wait(WAIT), "M2 chưa bắt đầu ghi yêu cầu đầu tiên")
+                waiting = origin.submit("DEV-02", "BORROW", "req-waiting-in-inbox")
+                self.assertFalse(waiting.done())
+            finally:
+                release_write.set()
+            origin.worker.join(WAIT)
+
+        self.assertFalse(origin.worker.is_alive())
+        self.assertEqual(origin.snapshot()["status"], "CRASHED")
+        self.assertTrue(pending.cancelled())
+        self.assertTrue(waiting.cancelled())
+
+    def test_storage_failure_rejects_submit_in_crash_callback_and_after_stop(self):
+        self.start_ring()
+        origin = self.c.nodes["M2"]
+        callback_futures = []
+
+        def submit_during_crash(kind, event):
+            if kind == "ROLE_CHANGED" and event["node_id"] == "M2" and event["status"] == "CRASHED":
+                callback_futures.append(origin.submit("DEV-01", "BORROW", "req-during-crash"))
+
+        self.c.observer = submit_during_crash
+        with patch.object(origin.storage, "save_state", side_effect=sqlite3.OperationalError("test: storage unavailable")):
+            self.c.wait(lambda s: s["M2"]["status"] == "CRASHED", msg="M2 chưa báo lỗi SQLite")
+            origin.worker.join(WAIT)
+
+        self.assertFalse(origin.worker.is_alive())
+        self.assertEqual(len(callback_futures), 1)
+        after_stop = origin.submit("DEV-01", "BORROW", "req-after-stop")
+        for request_id, future in (("req-during-crash", callback_futures[0]), ("req-after-stop", after_stop)):
+            with self.subTest(request_id=request_id):
+                self.assertTrue(future.done())
+                self.assertEqual(future.result(), {"request_id": request_id, "result": "NO_QUORUM"})
 
     def test_token_write_failure_stops_receiver_without_acknowledging(self):
         self.start_ring()
