@@ -1183,29 +1183,58 @@ def open_demo_chaos_panel(view, demo, on_refresh):
     panel = ttk.Frame(window, padding=14)
     panel.pack(fill="both", expand=True)
 
-    status = tk.StringVar(value="Chọn máy mục tiêu rồi bấm sự cố cần minh họa.")
-    ttk.Label(panel, textvariable=status, wraplength=340).pack(anchor="w", pady=(0, 8))
+    status = tk.StringVar(value="Bỏ tick máy để tắt (TH6/TH8/TH9), hoặc chọn máy mục tiêu rồi bấm sự cố.")
+    ttk.Label(panel, textvariable=status, wraplength=360).pack(anchor="w", pady=(0, 8))
+
+    # Hàng chọn bật/tắt trực tiếp từng máy (M1..M4)
+    power_frame = ttk.LabelFrame(panel, text="Bật / Tắt từng máy (tick = đang chạy)", padding=8)
+    power_frame.pack(fill="x", pady=(0, 8))
+    node_vars = {node: tk.BooleanVar(value=(node in demo.alive)) for node in MEMBERS}
+
+    def sync_node_checks():
+        if not window.winfo_exists():
+            return
+        for node, var in node_vars.items():
+            var.set(node in demo.alive)
+
+    view._demo_chaos_sync = sync_node_checks
+
+    def toggle_node_power(node):
+        if node_vars[node].get():
+            demo.revive_node(node)
+            status.set(f"Đã bật lại {node} (TH10 Rejoin).")
+        else:
+            demo.kill_node(node)
+            status.set(f"Đã tắt {node} (còn {len(demo.active_ring())}/{len(MEMBERS)} máy sống).")
+        on_refresh()
+
+    for node in MEMBERS:
+        ttk.Checkbutton(
+            power_frame, text=node, variable=node_vars[node],
+            command=lambda n=node: toggle_node_power(n),
+        ).pack(side="left", padx=8)
 
     target_row = ttk.Frame(panel)
     target_row.pack(fill="x", pady=(0, 8))
-    ttk.Label(target_row, text="Máy mục tiêu:").pack(side="left", padx=(0, 6))
+    ttk.Label(target_row, text="Máy mục tiêu (TH7 / TH11 / TH12):").pack(side="left", padx=(0, 6))
     target_var = tk.StringVar(value="M2")
     ttk.Combobox(target_row, values=MEMBERS, textvariable=target_var,
                  state="readonly", width=8).pack(side="left")
 
     def run_action(label, func):
         func()
+        sync_node_checks()
         status.set(f"Đã kích hoạt: {label}")
         on_refresh()
 
     buttons = (
         ("TH4 · Hủy Token (Monitor đổi epoch tạo lại)", lambda: demo.drop_token()),
         ("TH5 · Gửi lại Token epoch cũ (bị hủy)", lambda: demo.resend_old_token()),
-        ("TH6/TH8/TH9 · Tắt máy đã chọn", lambda: demo.kill_node(target_var.get())),
-        ("TH7 · Tự sập ngay khi nhận Token (máy đã chọn)", lambda: demo.crash_on_next_token(target_var.get())),
-        ("TH10 · Bật lại máy đã chọn (Rejoin)", lambda: demo.revive_node(target_var.get())),
-        ("TH11 · Đóng băng máy đã chọn (4 nhịp)", lambda: demo.freeze_node(target_var.get(), 4)),
-        ("TH12 · Chia mạng 3–1 (cô lập máy đã chọn)", lambda: demo.partition_3_1(target_var.get())),
+        ("TH6/TH8/TH9 · Tắt máy mục tiêu", lambda: demo.kill_node(target_var.get())),
+        ("TH7 · Tự sập ngay khi nhận Token (máy mục tiêu)", lambda: demo.crash_on_next_token(target_var.get())),
+        ("TH10 · Bật lại máy mục tiêu (Rejoin)", lambda: demo.revive_node(target_var.get())),
+        ("TH11 · Đóng băng máy mục tiêu (4 nhịp)", lambda: demo.freeze_node(target_var.get(), 4)),
+        ("TH12 · Chia mạng 3–1 (cô lập máy mục tiêu)", lambda: demo.partition_3_1(target_var.get())),
         ("TH12 · Chia mạng 2–2 (khóa ghi cả 2 bên)", lambda: demo.partition_2_2()),
         ("TH13 · Hợp nhất mạng (bỏ cô lập)", lambda: demo.heal_partition()),
         ("TH14 · Bỏ TOKEN_ACK kế tiếp", lambda: demo.drop_next_ack_once()),
@@ -1290,50 +1319,25 @@ def main():
                     )
                 )
 
-    ttk.Checkbutton(
-        sim_bar,
-        text="Tắt Token Ring (unsafe - TH3)",
-        variable=unsafe_var,
-        command=toggle_unsafe,
-    ).pack(side="left")
-
     def refresh_demo_view():
         view.update_snapshot(demo.snapshot_dict(args.node))
         for event_type, text, ev_node in demo.pop_events():
             view.write_log(text, node=ev_node, event_type=event_type)
+        sync_cb = getattr(view, "_demo_chaos_sync", None)
+        if callable(sync_cb):
+            try:
+                sync_cb()
+            except tk.TclError:
+                pass
 
-    ttk.Button(
-        sim_bar,
-        text="Giả lập sự cố",
-        command=lambda: open_demo_chaos_panel(view, demo, refresh_demo_view),
-    ).pack(side="left", padx=(8, 0))
-    ttk.Button(
-        sim_bar,
-        text="4 máy bấm Mượn cùng lúc (TH3)",
-        style="Batch.TButton",
-        command=run_th3_race,
-    ).pack(side="right")
-
+    paused = [False]
+    tick_after_id = [None]
     speed_labels = [label for label, _ in SPEED_PRESETS]
     speed_map = dict(SPEED_PRESETS)
     sim_speed_var = tk.StringVar(value=speed_labels[1])
     step_delay_ms = [500]
 
-    def on_sim_speed_change(_event=None):
-        delay = speed_map.get(sim_speed_var.get(), 0.5)
-        step_delay_ms[0] = int(delay * 1000)
-        view.write_log(f"Đã đổi tốc độ Token mô phỏng: {delay:.2f}s/bước")
-
-    sim_speed_box = ttk.Combobox(sim_bar, values=speed_labels, textvariable=sim_speed_var,
-                                 state="readonly", width=13)
-    sim_speed_box.pack(side="right", padx=(0, 8))
-    sim_speed_box.bind("<<ComboboxSelected>>", on_sim_speed_change)
-    ttk.Label(sim_bar, text="Tốc độ:").pack(side="right", padx=(0, 4))
-
-    view.write_log(f"Khởi động máy {args.node} · mô phỏng trong một tiến trình (có bảng Giả lập sự cố TH4–TH14).")
-    refresh_demo_view()
-
-    def tick():
+    def do_one_step():
         sender, target, token = demo.step()
         refresh_demo_view()
         if sender and target:
@@ -1342,7 +1346,76 @@ def main():
                 node=target,
                 event_type="TOKEN",
             )
-        root.after(step_delay_ms[0], tick)
+
+    def tick():
+        tick_after_id[0] = None
+        if paused[0]:
+            return
+        do_one_step()
+        if not paused[0]:
+            tick_after_id[0] = root.after(step_delay_ms[0], tick)
+
+    pause_btn = ttk.Button(sim_bar, text="⏸ Tạm dừng", width=12)
+
+    def toggle_pause():
+        paused[0] = not paused[0]
+        if paused[0]:
+            if tick_after_id[0] is not None:
+                try:
+                    root.after_cancel(tick_after_id[0])
+                except tk.TclError:
+                    pass
+                tick_after_id[0] = None
+            pause_btn.configure(text="▶ Tiếp tục")
+            step_btn.state(("!disabled",))
+            view.write_log("⏸ Đã tạm dừng vòng Token để giải thích.")
+        else:
+            pause_btn.configure(text="⏸ Tạm dừng")
+            step_btn.state(("disabled",))
+            view.write_log("▶ Tiếp tục chạy vòng Token.")
+            tick()
+
+    pause_btn.configure(command=toggle_pause)
+    pause_btn.pack(side="left")
+
+    step_btn = ttk.Button(sim_bar, text="⏭ 1 bước", width=9, command=do_one_step)
+    step_btn.state(("disabled",))
+    step_btn.pack(side="left", padx=(6, 0))
+
+    ttk.Button(
+        sim_bar,
+        text="Giả lập sự cố",
+        command=lambda: open_demo_chaos_panel(view, demo, refresh_demo_view),
+    ).pack(side="left", padx=(8, 0))
+
+    def on_sim_speed_change(_event=None):
+        delay = speed_map.get(sim_speed_var.get(), 0.5)
+        step_delay_ms[0] = int(delay * 1000)
+        view.write_log(f"Đã đổi tốc độ Token mô phỏng: {delay:.2f}s/bước")
+
+    sim_speed_box = ttk.Combobox(sim_bar, values=speed_labels, textvariable=sim_speed_var,
+                                 state="readonly", width=13)
+    sim_speed_box.pack(side="right")
+    sim_speed_box.bind("<<ComboboxSelected>>", on_sim_speed_change)
+    ttk.Label(sim_bar, text="Tốc độ:").pack(side="right", padx=(0, 4))
+
+    sim_bar2 = ttk.Frame(view)
+    sim_bar2.pack(fill="x", pady=(6, 0))
+    ttk.Checkbutton(
+        sim_bar2,
+        text="Tắt Token Ring (unsafe - TH3)",
+        variable=unsafe_var,
+        command=toggle_unsafe,
+    ).pack(side="left")
+    ttk.Button(
+        sim_bar2,
+        text="4 máy bấm Mượn cùng lúc (TH3)",
+        style="Batch.TButton",
+        command=run_th3_race,
+    ).pack(side="right")
+
+    view.write_log(f"Khởi động máy {args.node} · mô phỏng trong một tiến trình (có nút Tạm dừng & Giả lập sự cố TH4–TH14).")
+    refresh_demo_view()
 
     tick()
     root.mainloop()
