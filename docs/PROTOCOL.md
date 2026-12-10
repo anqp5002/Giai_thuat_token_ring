@@ -332,7 +332,7 @@ Các mã kết quả:
 | `NO_QUORUM` | Không đủ `quorum` node sống |
 
 - `NO_QUORUM` **trả ngay khi bấm** (không vào hàng đợi) và UI khóa nút Mượn/Trả. Khi `can_write` trở lại `true` thì UI mở khóa.
-- Nếu node đã có yêu cầu trong hàng đợi mà mất quorum trước khi token tới, yêu cầu đó cũng trả `NO_QUORUM` khi token tới và không được ghi.
+- Nếu node đã có yêu cầu trong hàng đợi mà mất quorum trước khi token tới, yêu cầu đó trả `NO_QUORUM` **ngay khi node phát hiện mất quorum** (timer) và không được ghi. Không chờ token tới, vì mất quorum thì token có thể không bao giờ tới (TH9: không sinh token mới). Nếu token tới trước thì nó cũng trả `NO_QUORUM` theo cùng quy tắc.
 - Chỗ phải bảo đảm khi code: lưu bản sao cục bộ **trước** khi chuyển token hoặc gửi ACK. Nhờ vậy sau khi một thao tác đã báo `SUCCESS`, state mới có trên ít nhất 2 node; khi đổi epoch, `quorum` phiếu (3 trong 4 node) luôn có ít nhất một phiếu từ node giữ state đó, vì hai tập có kích thước 2 và 3 trong 4 node luôn giao nhau.
 
 **Giới hạn đã thừa nhận:** nếu máy giữ token sập trước khi có ACK thì thao tác đó có thể mất. Người dùng chưa nhận kết quả nên khi node đó mở lại, UI truyền lại `request_id` cũ vào `submit`; `request_id` trùng sẽ bị bỏ qua nên không ghi hai lần (mục 12). Khi node không sập thì UI không cần làm gì thêm, node tự xác định kết quả theo (a) hoặc (b).
@@ -615,6 +615,9 @@ Mô phỏng lỗi ở **tầng ứng dụng** (không cần chặn mạng thật
 | `drop_next(type)` | Bỏ một message `TOKEN` hoặc `TOKEN_ACK` kế tiếp | TH14 |
 
 - Mọi message bị bỏ do chaos hook đều phát sự kiện `MESSAGE_DROPPED` kèm lý do (ví dụ `isolated`, `frozen`, `drop_next`).
+- `drop_token()` ACK token rồi mới hủy (bản sao đã lưu trước khi ACK, mục 6): bên gửi tưởng đã giao xong nên không gửi lại, token mất lặng lẽ và Monitor phát hiện bằng `TOKEN_TIMEOUT` (TH4). Đây là chủ ý.
+- Lý do `MESSAGE_DROPPED` của từng hook: `drop_token` → `drop_token`; `resend_old_token` → bên nhận phát `stale_epoch` (nếu chưa có bản sao thì bên gọi phát `no_old_token`); `crash_on_next_token` → `crashed`; `freeze` → `frozen`; `isolate` → `isolated`; `drop_next` → `drop_next`.
+- Trạng thái `CRASHED` (trong `ROLE_CHANGED` và `snapshot()["status"]`) chỉ xuất hiện khi chaos (`crash_on_next_token`) hoặc node tự dừng vì lỗi lưu trữ; nó **không** thuộc ba trạng thái giao thức ở mục 9 và `fault.py` không dùng.
 - Dừng node hẳn (TH6, TH8, TH9, TH10) là tắt tiến trình, không cần hook.
 
 ## 12. API RingNode và Storage
@@ -632,6 +635,8 @@ Mô phỏng lỗi ở **tầng ứng dụng** (không cần chặn mạng thật
 | `submit(device_id, action, request_id=None) -> Future[dict]` | `action` là `"BORROW"` hoặc `"RETURN"`. `request_id=None` thì node sinh `request_id` mới; UI chỉ truyền lại `request_id` cũ khi chính node đó đã sập rồi mở lại. Future hoàn thành khi kết quả được xác định theo (a) hoặc (b) ở mục 6 (hoặc ngay với `NO_QUORUM`) và trả về `{"request_id": "...", "result": "<mã ở mục 6>"}`, **luôn có `request_id`**. `request_id` đã có sẵn trong yêu cầu đang chờ thì trả lại cùng một kết quả, không tạo yêu cầu mới |
 | `snapshot() -> dict` | Ảnh chụp trạng thái hiện tại để UI vẽ |
 | Các chaos hook | Như mục 11 |
+
+Khi worker dừng, Future của các yêu cầu còn chờ trong node được hủy, kể cả yêu cầu mới vào hàng đợi. Gọi `submit()` khi worker đang dừng hoặc đã dừng trả ngay Future đã hoàn thành với `NO_QUORUM` và `request_id`.
 
 **`snapshot()` trả về:**
 
@@ -683,8 +688,8 @@ Ví dụ `data` của một sự kiện `MESSAGE_DROPPED`:
 | Hàm | Ý nghĩa |
 |---|---|
 | `load()` | Đọc lại `state`, `state_version`, `promised_epoch`, `monitor`, `last_seq` và các `request_results` gần nhất khi khởi động. Chưa có dữ liệu thì trả dữ liệu khởi tạo (3 thiết bị `AVAILABLE`, version 0) |
-| `save_state(state, version, epoch, monitor, seq)` | Ghi `devices`, `state_metadata` (kể cả `state_hash` tự tính, xem dưới) và `protocol_state` trong **một transaction** SQLite cục bộ |
-| `save_request(request_id, node_id, device_id, action, result, state_version, request_payload=None)` | Ghi một dòng `request_results`. `request_payload` chỉ có cho yêu cầu của chính node này |
+| `save_state(state, version, epoch, monitor, seq, *, recent_requests=None)` | Ghi `devices`, `state_metadata` (kể cả `state_hash` tự tính) và `protocol_state` trong **một transaction** SQLite cục bộ. Nếu truyền `recent_requests`, cùng transaction thay cửa sổ tối đa 50 kết quả. Truyền `[]` để xóa cửa sổ, để `None` để giữ kết quả đang lưu |
+| `save_request(request_id, node_id, device_id, action, result, state_version, request_payload=None, *, loan_id=None)` | Ghi một dòng `request_results`. `request_payload` chỉ có cho yêu cầu của chính node này. Với `RETURN` thành công, truyền `loan_id` của lượt mượn vừa kết thúc |
 
 Ánh xạ với `THIET_KE_DU_LIEU_KHO.md`:
 
@@ -695,7 +700,7 @@ Ví dụ `data` của một sự kiện `MESSAGE_DROPPED`:
 | `state_version` | `state_metadata.state_version` |
 | sha256 của JSON `state` | `state_metadata.state_hash` |
 | `epoch` (là `promised_epoch`), `monitor`, `seq` | `protocol_state.current_epoch`, `protocol_state.monitor_id`, `protocol_state.last_seq` (1 dòng) |
-| `recent_requests` | `request_results` (`request_id`, `node_id`, `requested_device_id`, `action`, `result`, `state_version`) |
+| `recent_requests` | `request_results` (`request_id`, `node_id`, `requested_device_id`, `action`, `result`, `state_version`, `loan_id`) |
 
 - `promised_epoch` **phải được lưu trước khi** gửi `EPOCH_VOTE` (mục 7), để node khởi động lại không chấp nhận lại token cũ.
 - Lưu bản sao mỗi khi token đi qua (mục 5) là gọi `save_state`.
