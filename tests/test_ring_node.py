@@ -289,6 +289,30 @@ class RingNodeTests(unittest.TestCase):
         self.c.wait_converged()
         self.assertEqual(self.c.snaps()["M1"]["state"]["DEV-01"]["borrowed_by"], "M2")
 
+    def test_th13_heal_partition_old_monitor_rejoins_and_syncs(self):
+        self.start_ring()
+        # Cô lập M4 (Monitor hiện tại) thành phân mảnh 3-1
+        self.c.nodes["M4"].isolate(["M1", "M2", "M3"])
+        for n in ("M1", "M2", "M3"):
+            self.c.nodes[n].isolate(["M4"])
+        self.c.wait(
+            lambda s: not s["M4"]["can_write"]
+            and all(s[n]["monitor"] == "M3" and s[n]["can_write"] for n in ("M1", "M2", "M3")),
+            msg="nhóm M1-M3 không bầu được M3 hoặc M4 chưa khóa ghi",
+        )
+        self.assertEqual(self.c.submit("M4", "DEV-01", "BORROW")["result"], "NO_QUORUM")
+        self.assertEqual(self.c.submit("M2", "DEV-01", "BORROW")["result"], "SUCCESS")
+
+        # Hợp nhất mạng: M4 (Monitor cũ) phải hạ vai trò, đồng bộ state và gia nhập dưới M3
+        for node in self.c.nodes.values():
+            node.isolate([])
+        self.c.wait_ready()
+        self.c.wait_converged()
+        snaps = self.c.snaps()
+        self.assertEqual(len({s["monitor"] for s in snaps.values()}), 1)
+        self.assertEqual(snaps["M4"]["state"]["DEV-01"]["borrowed_by"], "M2")
+        self.assertTrue(snaps["M4"]["can_write"])
+
 
 if __name__ == "__main__":
     unittest.main()

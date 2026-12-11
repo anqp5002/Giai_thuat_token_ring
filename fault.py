@@ -441,6 +441,7 @@ class FaultManager:
         if (
             self.status == STATUS_ACTIVE
             and self.monitor == self.node_id
+            and self.membership.has_quorum(now)
             and self._epoch_proposal is None
             and self._last_token_seen_at is not None
             and (now - self._last_token_seen_at) >= self.token_timeout
@@ -481,6 +482,17 @@ class FaultManager:
                 msg["state_version"],
                 now,
             )
+            if self.status == STATUS_ACTIVE:
+                reported_mon = msg.get("monitor")
+                if reported_mon is not None and reported_mon != self.monitor:
+                    agree = sum(
+                        1
+                        for nid, info in self.membership._peers.items()
+                        if self.membership.is_alive(nid, now) and info["monitor"] == reported_mon
+                    )
+                    if agree >= self.membership.quorum:
+                        self._enter_rejoining(now)
+                        return True
             self._update_quorum_status(now)
             return True
         if msg_type == "TOKEN_LOST":
@@ -772,7 +784,7 @@ class FaultManager:
         self._last_applied_coordinator = (new_monitor, frozenset(members))
         self._election_in_progress = False
         self._election_retry_after = None
-        was_cold = (self.status == STATUS_SYNCING)
+        was_cold = self.status in (STATUS_SYNCING, STATUS_REJOINING)
         self._set_monitor(new_monitor)
         self.host.set_token_monitor(new_monitor)
 

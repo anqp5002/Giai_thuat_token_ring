@@ -1,0 +1,20 @@
+{
+  "cluster_id": "lab-demo-lan-01",
+  "nodes": [
+    {"id": "M1", "num": 1, "host": "26.0.0.1", "port": 5001},
+    {"id": "M2", "num": 2, "host": "26.0.0.2", "port": 5002},
+    {"id": "M3", "num": 3, "host": "26.0.0.3", "port": 5003},
+    {"id": "M4", "num": 4, "host": "26.0.0.4", "port": 5004}
+  ],
+  "timeouts": {
+    "HEARTBEAT_INTERVAL": 1.0,
+    "NODE_DEAD": 4.5,
+    "TOKEN_PASS_DELAY": 0.6,
+    "ACK_TIMEOUT": 1.5,
+    "ACK_RETRIES": 2,
+    "TOKEN_TIMEOUT": 8.0,
+    "VOTE_TIMEOUT": 3.0,
+    "ELECTION_TIMEOUT": 4.5
+  }
+}
+

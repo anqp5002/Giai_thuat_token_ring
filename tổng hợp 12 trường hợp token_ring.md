@@ -38,26 +38,40 @@ Các trường hợp bên dưới dựa trên các giả định sau (theo `docs
 | `VOTE_TIMEOUT` | `2s` | Thời gian Monitor chờ phiếu `EPOCH_VOTE` |
 | `ELECTION_TIMEOUT` | `3s` | Thời gian initiator chờ `ELECTION` quay về vòng (hoặc chờ `STATE_SYNC` khi `SYNCING`) |
 
-> **Ràng buộc:** Thời gian đóng băng ở TH11 (`4s`) phải lớn hơn `NODE_DEAD` (`3s`) để chắc chắn kích hoạt loại node khỏi vòng.
+> **Ràng buộc:** Thời gian đóng băng ở TH11 (`4s` với `config.json`, hoặc `6s` với `config_lan.json`) phải lớn hơn `NODE_DEAD` để chắc chắn kích hoạt loại node khỏi vòng.
+
+### Tinh chỉnh timeout cho mạng thật LAN / Radmin VPN (`config_lan.json`)
+
+Khi chạy trên 4 laptop qua Wi-Fi hoặc Radmin VPN (ping ~30–120ms, dễ giật nhẹ), sử dụng file mẫu `config_lan.json` (thay 4 địa chỉ `host` bằng IP thật của 4 laptop và mở firewall cổng `5001–5004`):
+
+| Tên | Localhost (`config.json`) | LAN / Radmin VPN (`config_lan.json`) | Lý do điều chỉnh |
+|---|---|---|---|
+| `HEARTBEAT_INTERVAL` | `1.0s` | `1.0s` | Giữ nhịp đều 1s, băng thông thấp |
+| `NODE_DEAD` | `3.0s` | `4.5s` | Chịu được 4 nhịp trễ/giật Wi-Fi trước khi báo chết |
+| `TOKEN_PASS_DELAY` | `0.5s` | `0.6s` | 4 máy ≈ `2.4s`/vòng, dễ quan sát trên máy chiếu |
+| `ACK_TIMEOUT` | `1.0s` | `1.5s` | Tránh gửi lại `TOKEN` sớm khi TCP/SQLite hơi chậm |
+| `TOKEN_TIMEOUT` | `6.0s` | `8.0s` | Gấp >3 lần chu kỳ 1 vòng (`2.4s`), không báo mất Token giả |
+| `VOTE_TIMEOUT` | `2.0s` | `3.0s` | Đủ thời gian gom 3/4 phiếu `EPOCH_VOTE` qua LAN/VPN |
+| `ELECTION_TIMEOUT` | `3.0s` | `4.5s` | Khớp `NODE_DEAD`, đủ thời gian cho gói `ELECTION` đi trọn vòng |
 
 ## 3. Bảng tổng hợp 14 trường hợp trình diễn
 
-| TH | Nội dung | Kích hoạt | Kết quả mong đợi | Mục PROTOCOL |
-|---|---|---|---|---|
-| TH1 | Vòng rảnh, token luân chuyển | Mở sẵn 4 máy | Token chạy đều quanh vòng | §5 |
-| TH2 | Một máy mượn/trả | Thao tác bình thường trên 1 máy | Thao tác thành công khi máy kế tiếp ACK | §5, §6 |
-| TH3 | Tranh chấp đồng thời 1 máy chiếu | 4 người bấm Mượn cùng lúc; so sánh khi tắt và bật Token Ring | Bật Token Ring: 1 người mượn được, 3 người bị từ chối; tắt (chế độ không an toàn): có thể nhiều người cùng mượn | §5, §6 (chế độ `unsafe` thuộc dashboard) |
-| TH4 | Mất token | Nút "Hủy Token" | Monitor đề xuất epoch + 1, đủ 3/4 đồng ý thì sinh token mới | §7, §11 (`drop_token`) |
-| TH5 | Token cũ trễ mạng | Nút "Gửi lại Token cũ (Fake Lag)" | Token epoch cũ bị hủy | §5 (bước 1), §7, §11 (`resend_old_token`) |
-| TH6 | Máy thường sập lúc rảnh | Tắt app 1 máy | Vòng nối tắt qua máy đó; còn 3/4 nên vẫn Mượn/Trả được | §5 (bước 2, bước 6), §4 (định nghĩa node sống) |
-| TH7 | Máy sập lúc đang giữ token | Bật chế độ tự tắt app ngay khi nhận token | Tạo lại token theo TH4; thao tác chưa có ACK thì người dùng gửi lại cùng `request_id`, không bị ghi 2 lần | §5 (bước 6, bước 8), §7, §6 (giới hạn), §11 (`crash_on_next_token`) |
-| TH8 | Sập máy Monitor | Tắt app trên máy Monitor | Bầu cử vòng chọn Monitor mới | §8, §7 |
-| TH9 | Hai máy sập cùng lúc | Tắt 2 app cùng lúc | 2 máy còn lại nối vòng với nhau nhưng khóa Mượn/Trả vì 2/4 < quorum 3; chỉ xem. Mở lại 1 máy thì ghi trở lại | §6 (quorum, `NO_QUORUM`), §5 (bước 6), §9 |
-| TH10 | Máy khởi động lại, vào lại vòng | Mở lại app | `JOIN_REQUEST` và đồng bộ state | §9 |
-| TH11 | Máy treo tạm thời | Nút "Đóng băng tiến trình 4s" | Đóng băng 4s lâu hơn NODE_DEAD 3s nên máy bị loại khỏi vòng; hết đóng băng thì bỏ token/liên kết cũ, chuyển REJOINING và JOIN lại như TH10 | §9 (`REJOINING`), §11 (`freeze`) |
-| TH12 | Phân mảnh mạng 3-1 và 2-2 | Nút "Cô lập cụm" | 3-1: nhóm 3 máy ghi tiếp, máy lẻ chỉ xem; 2-2: cả hai bên chỉ xem | §10, §6, §7, §8, §11 (`isolate`) |
-| TH13 | (tùy chọn) Hợp nhất mạng | Bỏ cô lập | Nhóm thiểu số nhận epoch + state mới rồi vào lại vòng | §9, §10, §11 (`isolate`) |
-| TH14 | (tùy chọn) Mất token/ACK khi chuyển | Nút bỏ message ở tầng ứng dụng | Gửi lại cùng `seq`, bên nhận bỏ token trùng | §5 (bước 2–4), §11 (`drop_next`) |
+| TH | Nội dung | Kích hoạt | Kết quả mong đợi | Mục PROTOCOL | Đã chạy thật (Đạt/Không) |
+|---|---|---|---|---|---|
+| TH1 | Vòng rảnh, token luân chuyển | Mở sẵn 4 máy | Token chạy đều quanh vòng | §5 | Đạt (TCP localhost) / Chờ 4 laptop LAN |
+| TH2 | Một máy mượn/trả | Thao tác bình thường trên 1 máy | Thao tác thành công khi máy kế tiếp ACK | §5, §6 | Đạt (TCP localhost) / Chờ 4 laptop LAN |
+| TH3 | Tranh chấp đồng thời 1 máy chiếu | 4 người bấm Mượn cùng lúc; so sánh khi tắt và bật Token Ring | Bật Token Ring: 1 người mượn được, 3 người bị từ chối; tắt (chế độ không an toàn): có thể nhiều người cùng mượn | §5, §6 (chế độ `unsafe` thuộc dashboard) | Đạt (TCP localhost + Demo unsafe) / Chờ 4 laptop LAN |
+| TH4 | Mất token | Nút "Hủy Token" | Monitor đề xuất epoch + 1, đủ 3/4 đồng ý thì sinh token mới | §7, §11 (`drop_token`) | Đạt (TCP localhost) / Chờ 4 laptop LAN |
+| TH5 | Token cũ trễ mạng | Nút "Gửi lại Token cũ (Fake Lag)" | Token epoch cũ bị hủy | §5 (bước 1), §7, §11 (`resend_old_token`) | Đạt (TCP localhost) / Chờ 4 laptop LAN |
+| TH6 | Máy thường sập lúc rảnh | Tắt app 1 máy | Vòng nối tắt qua máy đó; còn 3/4 nên vẫn Mượn/Trả được | §5 (bước 2, bước 6), §4 (định nghĩa node sống) | Đạt (TCP localhost) / Chờ 4 laptop LAN |
+| TH7 | Máy sập lúc đang giữ token | Bật chế độ tự tắt app ngay khi nhận token | Tạo lại token theo TH4; thao tác chưa có ACK thì người dùng gửi lại cùng `request_id`, không bị ghi 2 lần | §5 (bước 6, bước 8), §7, §6 (giới hạn), §11 (`crash_on_next_token`) | Đạt (TCP localhost) / Chờ 4 laptop LAN |
+| TH8 | Sập máy Monitor | Tắt app trên máy Monitor | Bầu cử vòng chọn Monitor mới | §8, §7 | Đạt (TCP localhost) / Chờ 4 laptop LAN |
+| TH9 | Hai máy sập cùng lúc | Tắt 2 app cùng lúc | 2 máy còn lại nối vòng với nhau nhưng khóa Mượn/Trả vì 2/4 < quorum 3; chỉ xem. Mở lại 1 máy thì ghi trở lại | §6 (quorum, `NO_QUORUM`), §5 (bước 6), §9 | Đạt (TCP localhost) / Chờ 4 laptop LAN |
+| TH10 | Máy khởi động lại, vào lại vòng | Mở lại app | `JOIN_REQUEST` và đồng bộ state | §9 | Đạt (TCP localhost) / Chờ 4 laptop LAN |
+| TH11 | Máy treo tạm thời | Nút "Đóng băng tiến trình 4s" | Đóng băng 4s lâu hơn NODE_DEAD 3s nên máy bị loại khỏi vòng; hết đóng băng thì bỏ token/liên kết cũ, chuyển REJOINING và JOIN lại như TH10 | §9 (`REJOINING`), §11 (`freeze`) | Đạt (TCP localhost) / Chờ 4 laptop LAN |
+| TH12 | Phân mảnh mạng 3-1 và 2-2 | Nút "Cô lập cụm" | 3-1: nhóm 3 máy ghi tiếp, máy lẻ chỉ xem; 2-2: cả hai bên chỉ xem | §10, §6, §7, §8, §11 (`isolate`) | Đạt (TCP localhost) / Chờ 4 laptop LAN |
+| TH13 | (tùy chọn) Hợp nhất mạng | Bỏ cô lập | Nhóm thiểu số nhận epoch + state mới rồi vào lại vòng | §9, §10, §11 (`isolate`) | Đạt (TCP localhost, cả Monitor cũ) / Chờ 4 laptop LAN |
+| TH14 | (tùy chọn) Mất token/ACK khi chuyển | Nút bỏ message ở tầng ứng dụng | Gửi lại cùng `seq`, bên nhận bỏ token trùng | §5 (bước 2–4), §11 (`drop_next`) | Đạt (TCP localhost) / Chờ 4 laptop LAN |
 
 ## 4. Giải thích chi tiết từng trường hợp
 
