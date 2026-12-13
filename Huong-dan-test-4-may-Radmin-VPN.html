@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Token Ring Lab · Kiểm thử 4 máy qua Radmin VPN</title>
+<style>
+*{box-sizing:border-box}html{scroll-padding-top:16px}body{margin:0;background:#edf3f8;color:#182841;font:16px/1.6 "Segoe UI",Arial,sans-serif}main{max-width:1080px;margin:auto;padding:24px 16px 60px}header,section{border:1px solid #d8e2ed;background:white;border-radius:14px;padding:clamp(16px,3vw,32px);margin-bottom:18px}header{border-top:5px solid #2863d5}h1,h2,h3,p,ol,ul{margin:0 0 12px}h1,h2,h3{line-height:1.25}h1{font-size:clamp(28px,4vw,41px);letter-spacing:-1px}h2{font-size:23px}h3{font-size:18px;margin-top:22px}small,.muted{color:#50627d}small{font-weight:700;letter-spacing:1px}nav,.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}nav{margin-top:20px}a{color:#184fba}nav a,button,select{border-radius:7px;padding:8px 13px;font:inherit;font-weight:600;font-size:14px}nav a,button{background:#eaf1ff;color:#1748a6;border:0;text-decoration:none;cursor:pointer}nav a:hover,button:hover{filter:brightness(.94)}button.primary{background:#205ac9;color:white}button:disabled{opacity:.55;cursor:default}input,select{background:white;color:inherit;border:1px solid #becde1}input{font:inherit;border-radius:6px;padding:8px 10px;width:100%}.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:14px 0}.grid label{font-weight:650}.grid input{margin-top:4px;font-weight:400}.note,.ok,.warn{padding:12px 16px;border-radius:7px;margin:14px 0;background:#edf4ff;border-left:4px solid #2863d5}.ok{background:#eaf7f1;border-color:#14805b;color:#115844}.warn{background:#fff5e2;border-color:#dc8410;color:#754000}li{margin-bottom:6px}ol,ul{padding-left:23px}code,pre{font:14px/1.6 Consolas,monospace}code{color:#144895;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#14263e;color:#ebf4ff;border-radius:8px;margin:8px 0;padding:14px;user-select:all}.cmd{margin-bottom:15px}.cmd button{padding:5px 11px}details{border:1px solid #d8e3ef;border-radius:9px;margin:10px 0;padding:12px 15px}summary{cursor:pointer;font-weight:700;color:#19396e}details[open] summary{margin-bottom:12px}table{width:100%;border-collapse:collapse;font-size:15px;margin:12px 0}td,th{padding:9px;text-align:left;vertical-align:top;border-bottom:1px solid #dbe4ed}th{background:#eff4fb}td:first-child{font-weight:600}.scroll{overflow:auto}progress{accent-color:#17765a;width:min(250px,100%)}.ring{display:flex;gap:10px;align-items:center;justify-content:center;margin:18px 0;color:#306096}.ring b{background:#e8f0fd;padding:8px 4%;border-radius:6px}.ring b:first-child{background:#17604b;color:white}footer{text-align:center;color:#52647f}#feedback{min-height:24px;font-size:14px;margin-top:7px}select[data-result="Đạt"]{color:#096347;background:#e3f5ed}select[data-result="Chưa đạt"]{color:#982b27;background:#fff0ed}
+@media(max-width:680px){main{padding:12px 9px}body{font-size:15px}.grid{grid-template-columns:1fr 1fr}td,th{padding:6px;font-size:14px}.ring{gap:6px}.ring b{padding:6px 9px}details{padding:10px}h2{font-size:21px}}
+@media print{body{background:white;font-size:11pt}main{padding:0}button,nav,footer{display:none}header,section{border:0;padding:0}pre{color:black;background:white;border:1px solid #aaa}details,tr,.cmd{break-inside:avoid}h2,h3{break-after:avoid}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<small>TOKEN RING LAB &nbsp; / &nbsp; SPRINT 3</small>
+<h1>Kiểm thử 4 laptop qua Radmin VPN</h1>
+<p>Mỗi người chạy một nút trên Windows. M1 theo dõi cả vòng và ghi kết quả. Cả nhóm có thể dùng các mạng Wi-Fi khác nhau.</p>
+<div class="ring" aria-label="Vòng M1 đến M2 đến M3 đến M4 rồi quay về M1"><b>M1</b>→<b>M2</b>→<b>M3</b>→<b>M4</b>↩</div>
+<nav><a href="#setup">Chuẩn bị</a><a href="#vpn">Vào VPN</a><a href="#ip">Tạo cấu hình</a><a href="#run">Chạy máy</a><a href="#check">Kiểm tra mạng</a><a href="#cases">14 tình huống</a><a href="#fix">Xử lý lỗi</a></nav>
+</header>
+<section id="setup">
+<h2>1. Cả nhóm chuẩn bị cùng một bản chạy</h2>
+<ol>
+<li>Nhận <strong>TokenRing-Sprint3-Radmin.zip</strong> và file HTML này từ nhóm trưởng. Giải nén ZIP vào một thư mục mới, ví dụ <code>D:\TokenRing</code>. Mỗi laptop dùng kho dữ liệu riêng.</li>
+<li>Mở thư mục có <code>token_ring_dashboard.py</code> và <code>config_lan.json</code>. Bấm vào thanh địa chỉ của File Explorer, gõ <code>powershell</code> rồi nhấn Enter. Các lệnh dưới đây chạy tại thư mục này.</li>
+<li>Kiểm tra Python 3.10 trở lên và Tkinter. Nếu Windows chỉ nhận lệnh <code>py</code>, thay <code>python</code> bằng <code>py</code> trong các lệnh.</li>
+</ol>
+<div class="cmd"><pre>python --version
+python -m tkinter</pre></div>
+<p>Đóng cửa sổ Tkinter nhỏ vừa mở. Nếu thiếu Python, tải <a href="https://www.python.org/downloads/windows/">Python cho Windows</a> và chọn cài Tcl/Tk cùng Python.</p>
+<div class="note"><strong>Phân công</strong> · M1 tạo mạng, tổng hợp IP, gửi cấu hình và trình chiếu. M2 thử mượn/trả. M3 kiểm tra nhật ký và bầu cử. M4 thử ngắt kết nối và gia nhập lại. Cả bốn cùng thực hiện TH3 và TH12. Máy được bầu làm Monitor có thể thay đổi trong buổi thử.</div>
+</section>
+<section id="vpn">
+<h2>2. Tạo và tham gia mạng Radmin VPN</h2>
+<p>Cả bốn người cài <a href="https://www.radmin-vpn.com/">Radmin VPN</a>, mở ứng dụng, bật nút nguồn và giữ ứng dụng chạy suốt buổi thử.</p>
+<h3>M1 tạo mạng</h3>
+<ol><li>Chọn <strong>Create network</strong>, đặt tên mạng riêng cho nhóm, ví dụ <code>PTIT-TokenRing-Nhom4</code>.</li><li>Đặt mật khẩu rồi bấm <strong>Create</strong>. Gửi tên mạng và mật khẩu riêng cho ba thành viên.</li></ol>
+<h3>M2, M3, M4 vào mạng</h3>
+<ol><li>Chọn <strong>Join network</strong>. Nhập đúng tên mạng và mật khẩu rồi bấm <strong>Join</strong>.</li><li>Kiểm tra danh sách thành viên. Mỗi người gửi cho M1 ID máy và IPv4 hiển thị trên Radmin VPN, thường có dạng <code>26.x.x.x</code>.</li><li>Nhấp phải vào tên máy khác, chọn <strong>Ping</strong>. Nếu không nhận được phản hồi, tiếp tục kiểm tra TCP ở bước 5 vì Windows có thể chặn ping.</li></ol>
+<a href="https://www.radmin-vpn.com/help/index.html">Xem hình minh họa tạo và vào mạng của Radmin VPN</a>
+</section>
+<section id="ip">
+<h2>3. M1 tạo cấu hình chung cho cả nhóm</h2>
+<p>Điền đúng bốn IP Radmin. Ô trống chỉ gợi ý cách viết. Kiểm tra lại thứ tự ID, sau đó bấm <strong>Tải config_lan.json</strong>. Trang này tạo file ngay trên máy.</p>
+<div class="grid" id="addresses"></div>
+<div class="row"><button id="download" class="primary" disabled>Tải config_lan.json</button><button id="load">Đọc file cấu hình của nhóm</button><input type="file" id="file" accept=".json" hidden></div>
+<div id="feedback" role="status"></div>
+<details><summary>Xem nội dung cấu hình sẽ tải</summary><pre id="json">Điền đủ bốn IP để xem.</pre></details>
+<ol><li>M1 gửi file vừa tạo cho ba thành viên. Trên cả bốn máy, đặt file vào cùng thư mục với <code>token_ring_dashboard.py</code> và thay file mẫu <code>config_lan.json</code> trong bản ZIP.</li><li>Kiểm tra tên file. Nếu trình duyệt tự thêm <code>(1)</code>, hãy đổi về đúng <code>config_lan.json</code>. Giữ <code>config.json</code> cho buổi tập localhost.</li><li>M2–M4 có thể bấm <strong>Đọc file cấu hình của nhóm</strong> ở trên để điền IP vào các lệnh kiểm tra mạng bên dưới.</li></ol>
+<div class="cmd"><pre>python -m json.tool config_lan.json
+Get-FileHash -LiteralPath config_lan.json -Algorithm SHA256</pre></div>
+<p class="ok">Cả bốn máy đọc được JSON, thấy đúng bốn IP Radmin và có cùng giá trị Hash. Nếu IP thay đổi, M1 tạo lại file rồi gửi lại cho cả nhóm trước khi khởi động lại ứng dụng.</p>
+</section>
+<section id="run">
+<h2>4. Mỗi thành viên mở đúng một dashboard</h2>
+<div class="row"><label for="machine"><strong>Tôi đang dùng máy</strong></label><select id="machine" aria-label="Máy đang dùng"><option>M1</option><option>M2</option><option>M3</option><option>M4</option></select></div>
+<p id="role"></p>
+<div class="cmd"><pre id="start"></pre></div>
+<p>Chạy lệnh trên trong PowerShell đã mở ở bước 1. Hướng dẫn bật <code>--observer</code> cho cả nhóm để đối chiếu giữa các máy. Khi trình bày có thể bỏ tùy chọn này trên máy thành viên. Mỗi ID chỉ được chạy trên một laptop.</p>
+<details><summary>Xem lệnh của cả bốn máy</summary><div id="commands"></div></details>
+<p>Nếu Windows hỏi quyền kết nối mạng cho Python, cho phép trên mạng VPN của nhóm. Mở cả bốn dashboard và đợi khoảng 15–30 giây. Trong lúc khởi động có thể thấy <code>SYNCING</code> và các nút Mượn/Trả bị khóa.</p>
+<div class="warn"><strong>Để kiểm thử qua VPN, hãy bấm Mượn, Trả và Giả lập sự cố trên từng laptop.</strong> Nút Chạy kịch bản tự động mở bốn nút thử riêng trên localhost. Nếu vừa chạy bản tập, chọn Xem nhật ký chính để quay về vòng VPN.</div>
+</section>
+<section id="check">
+<h2>5. Kiểm tra kết nối trước khi thử sự cố</h2>
+<ol><li>Mở tab <strong>Giám sát</strong>. Kiểm tra dòng địa chỉ IP của máy hiện tại đúng với Radmin và cổng đã phân công. Mỗi máy phải thấy 4/4 hoạt động, thống nhất Monitor và quyền ghi khi vòng ổn định.</li><li>Mở thêm một cửa sổ PowerShell khi dashboard đang chạy. Các lệnh tự đổi theo máy đã chọn ở bước 4 và các IP nhập ở bước 3.</li></ol>
+<h3 id="networkTitle"></h3>
+<div class="cmd"><pre id="network"></pre></div>
+<p><code>TcpTestSucceeded : True</code> nghĩa là máy đích nhận kết nối TCP ở cổng tương ứng. Lặp lại trên cả bốn máy. Kiểm tra UDP bằng cách quan sát M1 có thấy các chặng M2 → M3 và M3 → M4 trên sơ đồ.</p>
+<details><summary>Nếu kết nối lỗi, kiểm tra cổng và tường lửa trên máy đích</summary>
+<p>Chọn đúng ID máy đích ở bước 4. Trong khi dashboard chạy, kiểm tra TCP và UDP trên chính laptop đó.</p>
+<div class="cmd"><pre id="ports"></pre></div>
+<p>Nếu cổng đang mở nhưng các máy khác vẫn không kết nối được, kiểm tra VPN, IP và Windows Defender Firewall. Khi cần tạo ngoại lệ, mở <strong>PowerShell với quyền quản trị</strong> trên máy đích. Đọc config ở bước 3 và chọn đúng máy trước khi sao chép. Hai luật dưới chỉ cho phép IP Radmin của ba bạn cùng nhóm đến cổng của máy này.</p>
+<div class="cmd"><pre id="firewall"></pre></div>
+<p>Thử lại TCP và quan sát sơ đồ. Sau buổi thử, nếu đã tạo hai luật trên, có thể gỡ bằng lệnh sau trên cùng máy.</p>
+<div class="cmd"><pre id="remove"></pre></div></details>
+<p class="ok"><strong>Thử nhanh</strong> · M2 chọn DEV-01 rồi bấm Mượn. Sau khi M2 báo thành công, xem cột Máy đang mượn trên M1, M3 và M4. M2 bấm Trả, chờ cả nhóm thấy Sẵn sàng.</p>
+</section>
+<section id="cases">
+<h2>6. Thực hiện và ghi kết quả của 14 tình huống</h2>
+<p>M1 mở từng mục, đọc thao tác cho nhóm và chọn kết quả sau khi kiểm tra. Trước ca độc lập tiếp theo, mở lại các máy đã tắt, bỏ cô lập và trả thiết bị. Giữ nguyên trạng thái giữa TH4 → TH5, TH8 → TH10 và TH12 → TH13.</p>
+<p>Để theo đúng thứ tự bản tập, hồi 1 chạy TH1–TH3, hồi 2 chạy TH4–TH7 rồi TH9, hồi 3 chạy TH8 rồi TH10–TH14. Bảng dưới sắp theo số để dễ tra cứu.</p>
+<div class="row"><progress id="progress" max="14" value="0"></progress><strong id="count" aria-live="polite"></strong><button id="export">Tải biên bản .txt</button></div>
+<p class="muted">Kết quả và ghi chú chỉ ở trong trang đang mở trên từng laptop. M1 tải biên bản trước khi tải lại hoặc đóng trang.</p>
+<div id="tests"></div>
+<h3>Bảng chọn máy cần cô lập cho TH12</h3>
+<p>Ở mỗi laptop, vào <strong>Giả lập sự cố</strong>, giữ Ctrl để chọn nhiều ID rồi bấm <strong>Cô lập các máy đã chọn</strong>. Mỗi hàng là thao tác trên một máy. Hoàn thành từng cột theo thứ tự.</p>
+<div class="scroll"><table><thead><tr><th>Đứng tại</th><th>Lượt 1 · Chia 3–1</th><th>Lượt 2 · Chia 2–2</th></tr></thead><tbody>
+<tr><td>M1</td><td>M4</td><td>M3, M4</td></tr><tr><td>M2</td><td>M4</td><td>M3, M4</td></tr><tr><td>M3</td><td>M4</td><td>M1, M2</td></tr><tr><td>M4</td><td>M1, M2, M3</td><td>M1, M2</td></tr>
+</tbody></table></div>
+<p>Giữa hai lượt, cả nhóm bấm Bỏ cô lập và chờ 4/4 máy hoạt động. Thực hiện TH13 sau mỗi lượt. Kết thúc bằng cách bỏ cô lập trên cả bốn máy.</p>
+</section>
+<section id="fix">
+<h2>7. Khi kết quả khác dự kiến</h2>
+<table><thead><tr><th>Hiện tượng</th><th>Cách kiểm tra</th></tr></thead><tbody>
+<tr><td>127.0.0.1 hoặc Mô phỏng</td><td>Đóng cửa sổ và chạy lại đúng dòng ở bước 4 với <code>--config config_lan.json</code>.</td></tr>
+<tr><td>SYNCING kéo dài</td><td>Đối chiếu ID, IP, Hash cấu hình và thử TCP cả hai chiều. Cụm cần ít nhất 3/4 nút liên lạc để cho phép ghi.</td></tr>
+<tr><td>WinError 10048</td><td>Kiểm tra có đang mở hai phiên cùng ID và cổng trên laptop đó hay không. Đóng phiên cũ.</td></tr>
+<tr><td>Kho cập nhật nhưng sơ đồ thiếu chặng</td><td>Kiểm tra cổng UDP ở bước 5. Cả nhóm dùng dashboard cùng phiên bản. Đối chiếu Nhật ký gốc ở máy gửi và máy nhận.</td></tr>
+<tr><td>CRASHED sau TH7</td><td>Hủy tự dừng chỉ gỡ lệnh trước lúc máy sập. Sau khi đã sập, đóng cửa sổ và chạy lại lệnh của chính máy đó.</td></tr>
+<tr><td>Monitor khác nhau</td><td>Chờ cụm ổn định. Nếu vẫn lệch, chụp tab Giám sát trên các máy, ghi Monitor, epoch, seq, thời điểm và các dòng ELECTION, COORDINATOR, JOIN_REQUEST, STATE_SYNC.</td></tr>
+<tr><td>Không thấy gói cũ</td><td>Chọn Nhật ký gốc → Tất cả tại máy nhận. Bộ lọc JOIN có thể trống khi chưa có máy gia nhập. Token mới có thể đã thay bản sao cũ ở TH5.</td></tr>
+</tbody></table>
+<h3>Kết thúc buổi thử</h3><p>M1 lưu biên bản. Cả nhóm bỏ cô lập, trả thiết bị, đóng dashboard rồi ngắt VPN. Giữ file SQLite của từng máy nếu muốn tiếp tục cùng buổi thử.</p>
+</section>
+<footer>Token Ring Lab · Hướng dẫn dùng cùng bản ghép Sprint 3 trên Windows</footer>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const template = {"cluster_id": "lab-demo-lan-01", "nodes": [{"id": "M1", "num": 1, "host": "26.0.0.1", "port": 5001}, {"id": "M2", "num": 2, "host": "26.0.0.2", "port": 5002}, {"id": "M3", "num": 3, "host": "26.0.0.3", "port": 5003}, {"id": "M4", "num": 4, "host": "26.0.0.4", "port": 5004}], "timeouts": {"HEARTBEAT_INTERVAL": 1.0, "NODE_DEAD": 4.5, "TOKEN_PASS_DELAY": 0.6, "ACK_TIMEOUT": 1.5, "ACK_RETRIES": 2, "TOKEN_TIMEOUT": 8.0, "VOTE_TIMEOUT": 3.0, "ELECTION_TIMEOUT": 4.5}};
+const inputs = template.nodes.map(({id,port},i) => {
+  const label = document.createElement('label');
+  label.textContent = id + ' · Cổng ' + port;
+  const input = document.createElement('input');
+  input.placeholder = 'VD 26.125.10.' + (11+i);
+  input.inputMode = 'decimal';
+  input.addEventListener('input', update);
+  label.append(input);
+  byId('addresses').append(label);
+  return input;
+});
+const launch = id => 'python token_ring_dashboard.py --node ' + id + ' --observer --config config_lan.json';
+for (const node of template.nodes) {
+  const box = document.createElement('div');
+  box.className = 'cmd';
+  const pre = document.createElement('pre');
+  pre.textContent = launch(node.id);
+  box.append(pre);
+  byId('commands').append(box);
+}
+function update() {
+  const ips = inputs.map(input => input.value.trim());
+  const valid = ips.every(ip => {
+    const parts = ip.split('.');
+    return parts.length === 4 && parts.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) < 256)
+      && Number(parts[0]) > 0 && Number(parts[0]) < 224 && parts[0] !== '127';
+  }) && new Set(ips).size === 4 && !ips.every((ip,i) => ip === template.nodes[i].host);
+  const nodes = template.nodes.map((node,i) => ({...node,host:ips[i]}));
+  const selected = byId('machine').value;
+  const local = nodes.find(node => node.id === selected);
+  const others = nodes.filter(node => node.id !== selected);
+  byId('feedback').textContent = valid ? 'Đã nhận bốn IPv4 khác nhau. Hãy đối chiếu với Radmin trước khi tải.' : 'Cần bốn IPv4 riêng của nhóm. Thay các địa chỉ mẫu trong file ZIP.';
+  byId('download').disabled = !valid;
+  byId('json').textContent = valid ? JSON.stringify({...template,nodes},null,2) : 'Điền đủ bốn IP để xem.';
+  byId('role').textContent = selected + ' · TCP và UDP ' + local.port + ' · ' + (selected === 'M1' ? 'Giám sát và ghi kết quả' : 'Máy thành viên có tab Giám sát');
+  byId('start').textContent = launch(selected);
+  byId('networkTitle').textContent = 'Kiểm tra từ ' + selected + ' đến ba máy còn lại';
+  const need = 'Điền IP hoặc đọc cấu hình ở bước 3 để tạo lệnh.';
+  byId('network').textContent = valid ? others.map(node => 'Test-NetConnection -ComputerName ' + node.host + ' -Port ' + node.port).join('\n') : need;
+  byId('ports').textContent = 'Get-NetTCPConnection -State Listen -LocalPort ' + local.port + '\nGet-NetUDPEndpoint -LocalPort ' + local.port;
+  const names = ['TCP','UDP'].map(protocol => 'TokenRingLab-VPN-' + selected + '-' + protocol);
+  byId('firewall').textContent = valid ? ['TCP','UDP'].map((protocol,i) =>
+    'New-NetFirewallRule -Name "' + names[i] + '" -DisplayName "' + names[i] + '" -Direction Inbound -Action Allow -Protocol ' + protocol + ' -LocalAddress ' + local.host + ' -LocalPort ' + local.port + ' -RemoteAddress ' + others.map(n => n.host).join(',')).join('\n') : need;
+  byId('remove').textContent = 'Remove-NetFirewallRule -Name ' + names.join(',');
+  for(const id of ['network','firewall']) byId(id).parentElement.querySelector('button').disabled = !valid;
+}
+function save(name,text,type) {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([text],{type}));
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href),2000);
+}
+byId('download').onclick = () => save('config_lan.json',byId('json').textContent,'application/json');
+byId('machine').onchange = update;
+byId('load').onclick = () => byId('file').click();
+byId('file').onchange = async event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    const ips = template.nodes.map(node => data.nodes.find(n => n.id === node.id && n.port === node.port).host);
+    inputs.forEach((input,i) => input.value = ips[i]);
+    update();
+  } catch {
+    byId('feedback').textContent = 'Không đọc được danh sách M1–M4. Kiểm tra lại config_lan.json và các cổng 5001–5004.';
+  }
+  event.target.value = '';
+};
+for (const box of document.querySelectorAll('.cmd')) {
+  const btn = document.createElement('button');
+  const code = box.querySelector('pre');
+  btn.textContent = 'Sao chép lệnh';
+  btn.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      btn.textContent = 'Đã sao chép';
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(code);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      btn.textContent = 'Đã chọn lệnh · Nhấn Ctrl+C';
+    }
+    setTimeout(() => btn.textContent = 'Sao chép lệnh',2200);
+  };
+  box.append(btn);
+}
+update();
+const cases = [
+['Theo dõi vòng token','M1 mở Giám sát → Tóm tắt. Tick Hiện từng bước token. Theo dõi ít nhất hai vòng.','Token qua M1 → M2 → M3 → M4 → M1, seq tăng dần trong cùng epoch.'],
+['Mượn và trả thiết bị','M2 chọn DEV-01 → Mượn. Đợi báo thành công và để các máy đối chiếu kho. Sau đó M2 bấm Trả.','Bốn máy lần lượt thấy M2 đang mượn, rồi cùng thấy DEV-01 Sẵn sàng.'],
+['Bốn người tranh một thiết bị','Cả nhóm chọn DEV-01 đang sẵn sàng. M1 đếm 3, 2, 1 rồi cả bốn cùng bấm Mượn. Người thắng trả thiết bị sau khi ghi kết quả.','Một máy thành công, ba máy bị từ chối. Thứ tự xử lý phụ thuộc lúc token đến từng máy. Nút So sánh TH3 dùng kho thử riêng.'],
+['Mất token','Ghi epoch hiện tại. M2 mở Giả lập sự cố → Hủy token. M1 theo dõi Nhật ký gốc. Chờ Monitor phát hiện sau ngưỡng 8 giây và hoàn tất bỏ phiếu.','Epoch tăng, token chạy lại khi đủ phiếu. Chuẩn bị bấm TH5 ngay khi đời mới xuất hiện.'],
+['Token đời cũ đến muộn','Một máy còn giữ bản sao cũ bấm Gửi lại token cũ (Fake Lag). Máy nhận mở Nhật ký gốc → TOKEN. Nếu bản sao đã bị thay, lặp TH4 và thử sớm hơn.','Có MESSAGE_DROPPED với stale_epoch. Nếu chỉ thấy duplicate_seq, nhóm mới thử được trùng lượt trong cùng đời.'],
+['Máy thường dừng khi rảnh','Chọn nút khác Monitor, ví dụ M2. Đóng dashboard lúc token vừa rời máy. Chờ quá 4,5 giây rồi thử mượn/trả từ M1. Mở lại M2.','Máy đã tắt mờ đi, mũi tên nối qua máy kế tiếp. Ba máy còn lại vẫn ghi được.'],
+['Máy tự dừng khi nhận token','Trên một máy thường, ví dụ M3, bấm Giả lập sự cố → Tự dừng khi nhận token. Đợi CRASHED. Xem M1 phục hồi vòng rồi mở lại M3 bằng lệnh cũ.','Ba máy còn lại có token chạy tiếp sau phục hồi. Bài thử này kiểm tra phục hồi vòng. Kiểm tra gửi lại cùng request_id là phần riêng của bộ test lõi.'],
+['Bầu Monitor mới','Đọc tên Monitor ở cả bốn máy. Nếu là M4, đóng dashboard M4, giữ Radmin chạy. M1, M2, M3 mở Nhật ký gốc → ELECTION. Giữ M4 tắt để thực hiện TH10.','Ba máy thống nhất Monitor mới. Nếu M4 vừa tắt và ba máy còn lại hoạt động, dự kiến M3 được bầu.'],
+['Mất và khôi phục quorum','Từ trạng thái 4/4, đóng M2 và M3. Chờ M1 và M4 cùng khóa ghi. Mở lại riêng M2, chờ hoạt động, thử M1 mượn/trả rồi mở lại M3.','2/4 chỉ xem. Khi đủ 3/4 máy và vòng ổn định, M1 mượn/trả được.'],
+['M4 gia nhập lại sau TH8','Khi M4 đang tắt, M2 mượn DEV-01. Ghi Monitor hiện tại. M4 chạy lại đúng lệnh và thư mục ở bước 4. Xem JOIN_REQUEST và STATE_SYNC trong Nhật ký gốc. Sau khi đối chiếu, M2 trả thiết bị.','M4 thấy M2 mượn DEV-01, cả bốn nút hoạt động và M3 tiếp tục làm Monitor nếu đã được bầu tại TH8.'],
+['Đóng băng tạm thời','M2 mở Giả lập sự cố → Đóng băng 6 giây. M1 theo dõi M2 trong bảng kết nối. Giữ cửa sổ M2 mở.','Với config_lan.json, NODE_DEAD là 4,5 giây. M2 bị bỏ qua tạm thời rồi tự gia nhập lại. Nếu dùng riêng dashboard TV4, nút này cố định 4 giây, ngắn hơn ngưỡng 4,5 giây. Hãy dùng bản ghép Sprint 3 để thử TH11 với 6 giây.'],
+['Chia mạng 3–1 và 2–2','Dùng bảng chọn máy bên dưới. Lượt 1 cô lập M4, đợi nhóm ba ổn định rồi M2 mượn DEV-01. Thực hiện TH13 và trả thiết bị. Lượt 2 chia 2–2 rồi kiểm tra quyền ghi trên cả hai phía.','Lượt 1 chỉ nhóm ba máy được ghi. Lượt 2 cả hai nhóm đều khóa ghi.'],
+['Hợp nhất sau chia mạng','Sau mỗi lượt TH12, cả bốn người bấm Bỏ cô lập. Đợi 4/4 và đối chiếu Monitor, epoch, người mượn. Sau lượt 3–1, kiểm tra M4 nhận dữ liệu của M2 trước khi trả.','Các máy thống nhất Monitor và kho, vòng hoạt động lại. Khi M3 đã thay M4, kiểm tra M3 vẫn giữ vai trò Monitor.'],
+['Mất TOKEN và mất ACK','Trên M3, bấm Bỏ gói TOKEN kế tiếp. Chờ vòng chạy lại. Sau đó bấm Bỏ gói ACK kế tiếp. Xem Nhật ký gốc → TOKEN tại M3 và hai máy lân cận. Đối chiếu seq trong từng lượt thử.','Gói bị bỏ có lý do drop_next. Khi mất TOKEN, gói được gửi lại cùng seq. Khi mất ACK, máy nhận bỏ TOKEN trùng với duplicate_seq và gửi lại ACK.']
+];
+const results = cases.map(([title,how,expected],i) => {
+  const card = document.createElement('details');
+  card.open = i === 0;
+  card.innerHTML = '<summary></summary><p></p><p class="ok"></p><div class="row"><label>Kết quả <select><option>Chưa thử</option><option>Đạt</option><option>Chưa đạt</option></select></label></div><input placeholder="Ghi chú, máy gặp lỗi, epoch hoặc seq">';
+  const name = 'TH' + (i+1) + ' · ' + title;
+  card.querySelector('summary').textContent = name;
+  card.querySelector('p').textContent = how;
+  card.querySelector('.ok').textContent = 'Mong đợi · ' + expected;
+  const select = card.querySelector('select');
+  const note = card.querySelector('input');
+  note.setAttribute('aria-label','Ghi chú ' + name);
+  select.onchange = () => {
+    select.dataset.result = select.value;
+    card.querySelector('summary').textContent = name + ' · ' + select.value;
+    countResults();
+  };
+  byId('tests').append(card);
+  return {name, select, note};
+});
+function countResults() {
+  const passed = results.filter(r => r.select.value === 'Đạt').length;
+  const failed = results.filter(r => r.select.value === 'Chưa đạt').length;
+  byId('progress').value = passed + failed;
+  byId('count').textContent = 'Đã thử ' + (passed+failed) + '/14 · Đạt ' + passed + ' · Chưa đạt ' + failed;
+}
+countResults();
+byId('export').onclick = () => {
+  const lines = ['Token Ring Lab · Radmin VPN', new Date().toLocaleString('vi-VN'), byId('count').textContent];
+  for (const r of results) lines.push(r.name + ' · ' + r.select.value + ' · ' + r.note.value);
+  save('Ket-qua-14-TH-Radmin.txt','\uFEFF'+lines.join('\r\n'),'text/plain;charset=utf-8');
+};
+</script>
+</body>
+</html>
