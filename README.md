@@ -116,10 +116,31 @@ python -m unittest discover -s tests
 
 Mỗi node lưu bản sao vào SQLite riêng (`data/inventory_<node>.db` khi chạy từ dòng lệnh).
 
+## Dashboard Sprint 2 trên một máy
+
+Cần Python có Tkinter. Chạy tại thư mục gốc của dự án. Không chạy đồng thời CLI và giao diện trên cùng một cổng.
+
+- Tập mượn/trả không cần mạng: `python token_ring_dashboard.py --observer` dùng `DemoRing` trong bộ nhớ.
+- Để dùng **Chaos Panel** với `RingNode` thật, mở **bốn terminal** ở cùng thư mục, mỗi terminal chạy một lệnh:
+
+```sh
+python token_ring_dashboard.py --node M1 --config config.json
+python token_ring_dashboard.py --node M2 --config config.json
+python token_ring_dashboard.py --node M3 --config config.json
+python token_ring_dashboard.py --node M4 --config config.json --observer
+```
+
+Đợi vòng cho phép ghi. Bấm **Mượn** rồi **Trả** DEV-01, xem thay đổi ở tab **Giám sát**. Mỗi cửa sổ dùng một tệp `inventory_<node>.db` trong thư mục chạy. TCP xử lý giao thức; UDP cùng số cổng chuyển bản tin giám sát rút gọn, không quyết định quyền ghi. Khi UDP không mở được, giao diện vẫn dùng trạng thái TCP cục bộ.
+
+- **Giả lập sự cố** tác động lên máy của cửa sổ hiện tại: hủy token, gửi lại token cũ, tự dừng khi nhận token, đóng băng 4 giây, cô lập/bỏ cô lập và bỏ gói TOKEN hoặc ACK kế tiếp (TH14). Muốn gia nhập lại sau khi tự dừng, đóng rồi mở lại cửa sổ đó bằng cùng lệnh.
+- **TH3** chạy trên kho thử tách biệt, không sửa kho TCP. Bật dùng `DemoRing` để tuần tự hóa bốn yêu cầu; tắt dùng `UnsafeRing` để minh họa tranh chấp. Số bên tắt là kết quả chạy, không phải hằng số.
+- **Giám sát → Tóm tắt** lấy mẫu từ `Metrics.on_event` của **chính node mở Observer**. Gửi yêu cầu tại node này để đo số chặng, thời gian chờ và số gói TOKEN + ACK mà nó gửi trong lúc chờ. Thời gian một vòng chỉ có mẫu khi node này là Monitor và nhận token hai lần trong cùng epoch. Dấu `—` nghĩa là chưa có mẫu, không phải số 0. Đây không phải số liệu tổng hợp toàn cụm.
+- Lọc nhật ký cục bộ theo TOKEN (gồm ACK), ELECTION (gồm COORDINATOR) hoặc JOIN (gồm STATE_SYNC). Dữ liệu các máy khác trong bản tóm tắt là thông tin quan sát qua UDP.
+
 ## Trạng thái
 
 - `docs/PROTOCOL.md`: bản r5, đã chốt; code theo đúng tài liệu này.
 - `token_ring.py`: `RingNode` (TCP, chuyền `TOKEN`/`TOKEN_ACK`, `seq`, epoch, quy tắc ghi, chaos hooks), dùng `fault.py` và `storage.py`. Test tích hợp `tests/test_ring_node.py` chạy 4 node qua TCP thật cho TH1–TH12 và TH14.
 - `fault.py` (Ho Van Duc), `storage.py` (Khánh Duy Phạm): đã ghép với `RingNode`.
-- Nhánh `tv4/token-ring-dashboard`: dashboard Tkinter, cần chuyển sang API `RingNode` mới (mục 12 PROTOCOL).
+- `token_ring_dashboard.py`: giao diện Tkinter tích hợp từ `tv4/token-ring-dashboard` tại `2c118cb`, chỉ lấy phần Sprint 2.
 - Kế hoạch 3 sprint: `docs/SPRINT.md`.
