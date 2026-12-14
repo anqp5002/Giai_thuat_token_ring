@@ -72,4 +72,8 @@ Ghi ở đây mỗi cuối sprint: việc nào chưa xong, chuyển sang sprint 
 
 | Sprint | Việc | Chuyển sang | Người |
 |---|---|---|---|
-| | | | |
+| 2 | Chaos Panel nối `RingNode` thật qua 6 hook mục 11 (và chế độ "Tắt Token Ring" nối `unsafe_ring.py`) | Sprint 2 (chưa xong) | HieuNguyen |
+| 2 | Merge dashboard `tv4/token-ring-dashboard` qua PR (chưa nối `RingNode` thật, Hiếu tự mở PR) | Sprint 2 (chưa xong) | HieuNguyen |
+| 2 | Bổ sung `loan_id` vào chữ ký lưu RETURN trong PROTOCOL mục 12 cho khớp `storage.py` | Sprint 2 | Khánh Duy Phạm |
+| 2 | Merge PR #5 (`storage/sprint-2`) rồi PR `core/sprint-2` (đặt chồng lên #5, merge sau #5) vào `main` | Họp nhóm cuối Sprint 2 (chờ review của người khác) | Cả nhóm |
+| 3 | Chạy thật TH4–TH12 trên 4 laptop, đo số liệu | Sprint 3 | Ho Van Duc, Khánh Duy Phạm |
